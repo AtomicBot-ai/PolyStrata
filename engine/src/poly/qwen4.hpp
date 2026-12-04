@@ -27,6 +27,8 @@ class Qwen4 final : public Qwen35 {
     void metal_prepare_token(int32_t) override;
     bool metal_decode_experts(const Layer&, int, int, const void* const*) override;
     bool metal_decode_product(const Dev&, const float*, float*, int) override;
+#else
+    void moe_shared(const Layer& l, int il, int n) override { shared_with_router(l, il, n, whole_rec_); }
 #endif
     void sparse_attention(int, int, int);
     struct Index {
@@ -65,7 +67,12 @@ class Qwen4 final : public Qwen35 {
     uint64_t mult_[3], vocab_[16], offset_[16];
     std::vector<float> host_;
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
-    void mix(const Mix&, float*, int, float*, const float* add = nullptr);
+    bool prepare_dynamic_pass(int n) override;
+    bool bells() const override { return pass_replay_; }
+    bool pass_replay_ = false, fuse_quant_ = false;
+    unsigned* mix_counts_ = nullptr;
+    float* prepare_ple(int n, float* ids);
+    bool mix(const Mix&, float*, int, float*, const float* add = nullptr);
     void gather_row(int32_t, const float*, float*);
     bool replay_head(int il, int n) const override;
     bool cuda_attention_ = false, cuda_mix_ = false, expand_mix_ = false;

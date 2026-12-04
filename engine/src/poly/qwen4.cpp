@@ -56,6 +56,10 @@ void Qwen4::load_geometry() {
     const char* mix = std::getenv("STRATA_POLY_QWEN4_CUDA_MIX");
     expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix;
     cuda_mix_ = expand_mix_ || (mix && std::strcmp(mix, "1") == 0);
+    const char* pass = std::getenv("STRATA_POLY_QWEN4_CUDA_PASS");
+    pass_replay_ = !opt_.draft && cuda_attention_ && pass && std::strcmp(pass, "1") == 0;
+    const char* quant = std::getenv("STRATA_POLY_QWEN4_CUDA_QFUSE");
+    fuse_quant_ = !opt_.draft && cuda_mix_ && quant && std::strcmp(quant, "1") == 0;
     if (q5_mix)
         std::fprintf(stderr, "strata-poly: Qwen4 Q5_K mixers %s, graphs %s, attention replay %s\n",
                      expand_mix_ ? "expanded to BF16" : "packed", opt_.graphs ? "on" : "off",
@@ -278,7 +282,7 @@ bool Qwen4::metal_decode_product(const Dev& w, const float* x, float* y, int n) 
 }
 #endif
 
-void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
+bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
 #if defined(STRATA_GPU_METAL)
     // Window::gr_read, using Poly's per-row buffers and optional final injection.
     if (opt_.metal_optimize && n <= 2 && m.down.type == q8 && m.up.type == q8 && (!m.inject.p || m.inject.type == q8) &&
@@ -287,7 +291,7 @@ void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
         q4_run(st_, n * (m.inject.p ? 260 : 256),
                {{m.down.p, m.inject.p, norm_, low_, inject_}, Q4Op::HcDown, n, m.inject.p ? 260 : 256});
         q4_run(st_, n * 128, {{m.up.p, low_, norm_, out}, Q4Op::HcUp, n});
-        return;
+        return false;
     }
 #endif
     if (add)
@@ -319,9 +323,12 @@ void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
             a.rs = gate_ + i * 4;
             a.inject_out = inject_ + i * 4;
             a.mixed = out + i * E;
+            if (n == 1 && mix_counts_ && m.inject.p && out == xn_) {
+                a.q8_cnt = mix_counts_;
+                a.q8_mixed = static_cast<uint8_t*>(xq_) + i * kernels::native_q8_1_bytes(E);
+            }
         }
-        kernels::fused_gr_read_multi(args, n, norm_, st_);
-        return;
+        return kernels::fused_gr_read_multi(args, n, norm_, st_);
     }
 #endif
     q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, Q4Op::StreamNorm, n});
@@ -338,6 +345,7 @@ void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
     q4_run(st_, n, {{low_}, Q4Op::LowSilu, n});
     lin(m.up, low_, gate_, n);
     q4_run(st_, n, {{norm_, gate_, out}, Q4Op::MixStreams, n});
+    return false;
 }
 
 void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
@@ -371,29 +379,47 @@ void Qwen4::metal_prepare_token(int32_t token) {
 }
 #endif
 
+// The saved device history stays authoritative across resets and parked requests.
+float* Qwen4::prepare_ple(int n, float* ids) {
+    float prev[2] = {248044, 248044};
+    if (pos_)
+        ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
+    // The stream may still be reading host_ even at position zero after a reset.
+    ck(cudaStreamSynchronize(cs(st_)), "PLE history");
+    host_.resize(size_t(n) * (E + 2));
+    float* tail = host_.data() + size_t(n) * E;
+    for (int i = 0; i < n; ++i) {
+        gather_row(tok_[i], prev, host_.data() + i * E);
+        tail[2 * i] = prev[0] = prev[1];
+        tail[2 * i + 1] = prev[1] = float(tok_[i]);
+    }
+    ck(cudaMemcpyAsync(emb_, host_.data(), size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+       "PLE rows");
+    return tail;
+}
+
+bool Qwen4::prepare_dynamic_pass(int n) {
+    if (!pass_replay_ || n != 1 || prefetch_k_ > 0 || snap_bits_ || kv_ring() || pos_ >= 2052 ||
+        (!all_cached() && !bell_))
+        return false;
+    for (int il = 0; il < n_layer_; ++il)
+        if (layers_[il].moe && layers_[il].card != 1)
+            return false;
+    // The whole graph consumes the gathered embedding at layer 1. Without
+    // snapshots the two history IDs can advance before the convolution.
+    float* ids = state_ + Qwen35::recurrent_floats() + 9 * H;
+    float* tail = prepare_ple(1, ids);
+    ck(cudaMemcpyAsync(ids, tail, 2 * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE token IDs");
+    return true;
+}
+
 void Qwen4::ple(int n) {
     const size_t off = Qwen35::recurrent_floats();
     float* past = state_ + off;
     float* ids = past + 9 * H;
-    const bool prepared = prepared_;
+    const bool prepared = prepared_ || (pass_replay_ && whole_rec_);
     prepared_ = false;
-    float* tail = nullptr;
-    if (!prepared) {
-        float prev[2] = {248044, 248044};
-        if (pos_)
-            ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
-        // The stream may still be reading host_ even at position zero after a reset.
-        ck(cudaStreamSynchronize(cs(st_)), "PLE history");
-        host_.resize(size_t(n) * (E + 2));
-        tail = host_.data() + size_t(n) * E;
-        for (int i = 0; i < n; ++i) {
-            gather_row(tok_[i], prev, host_.data() + i * E);
-            tail[2 * i] = prev[0] = prev[1];
-            tail[2 * i + 1] = prev[1] = float(tok_[i]);
-        }
-        ck(cudaMemcpyAsync(emb_, host_.data(), size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
-           "PLE rows");
-    }
+    float* tail = prepared ? nullptr : prepare_ple(n, ids);
     lin(key_, emb_, gate_, n);
     lin(value_, emb_, value_buf_, n);
     q4_run(st_, 4 * n, {{gate_, fp(kn_), gate_}, Q4Op::StreamNorm, n});
@@ -423,7 +449,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         ple(n);
         dbg("ple", il, r_, H);
     }
-    mix(mixes_[il].attention, r_, n, xn_);
+    const bool attn_quantized = mix(mixes_[il].attention, r_, n, xn_);
     dbg("hc_attn", il, xn_, E);
     auto& b = blocks_[il];
 #if defined(STRATA_GPU_METAL)
@@ -445,14 +471,14 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     } else
 #endif
     {
-        kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+        if (!attn_quantized) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
         if (b.gdn)
             gdn(b, n);
         else
             sparse_attention(il, int(pos_), n);
     }
     dbg(b.gdn ? "gdn" : "qsa", il, ao_, E);
-    mix(mixes_[il].ffn, r_, n, xn_, ao_);
+    const bool ffn_quantized = mix(mixes_[il].ffn, r_, n, xn_, ao_);
     dbg("hc_ffn", il, xn_, E);
 #if defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
@@ -463,8 +489,10 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         return;
     }
 #endif
-    kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
-    if (!batched(l, n))
+    if (!ffn_quantized) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+    // Whole passes route on the GPU. The doorbell supplies any CPU misses,
+    // so there is no reason to copy every layer's scores and input to the host.
+    if (!whole_rec_ && !batched(l, n))
         moe_router(l, n);
 }
 
@@ -539,6 +567,12 @@ void Qwen4::draft_step(int32_t token, int i) {
 
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
+    if (fuse_quant_) {
+        // One counter per Q8 block. Strata's last writer resets each counter.
+        constexpr size_t bytes = E / 32 * sizeof(unsigned);
+        mix_counts_ = static_cast<unsigned*>(dmalloc(bytes, "Qwen4 mixer counters"));
+        ck(cudaMemsetAsync(mix_counts_, 0, bytes, cs(st_)), "Qwen4 mixer counters");
+    }
     for (size_t il = 0; il < index_.size(); ++il)
         if (!blocks_[il].gdn)
             index_[il].rows = static_cast<float*>(kv_alloc(256 * sizeof(float), 1));

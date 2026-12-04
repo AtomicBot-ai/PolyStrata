@@ -71,6 +71,28 @@ MTP still needs explicit selection. Set overrides before starting the engine.
   78.49 to 103.84 ms. The ninth output token changed. Use `--compare bf16`
   to measure this option against the original replay.
 
+For single-token CUDA decode without MTP, the experimental `pass+fusion` rows
+use these settings together. IQ2 keeps its BF16 expansion. IQ3 and Compact
+keep their Q8 mixers in the original format.
+
+```powershell
+$env:STRATA_POLY_QWEN4_CUDA_GRAPHS = "1"
+$env:STRATA_POLY_QWEN4_CUDA_ATTN = "1"
+$env:STRATA_POLY_QWEN4_CUDA_MIX = "bf16"
+$env:STRATA_POLY_QWEN4_CUDA_PASS = "1"
+$env:STRATA_POLY_QWEN4_CUDA_QFUSE = "1"
+```
+
+Use `--no-draft --window 1 --lookup 0` with the native engine. PASS prepares
+the layer 1 embedding from the saved token history before launching the layers.
+This lets one CUDA graph run the layers with GPU routing and a paired router
+and shared gate projection. It reads Poly's live expert slots. When some experts
+are on the CPU, Poly can signal the host from the GPU for missing experts.
+Set `STRATA_POLY_BELL=0` to disable this option. At the sparse cutoff (position
+2052), or when a snapshot is needed, Poly uses its layer path. QFUSE lets
+the stream mixer write the quantized input for the following products directly.
+PASS and QFUSE default off and are ignored with embedded drafting.
+
 The CSV uses the first 43-token example in `tools/bench/qwen4_metal.py`, greedy
 sampling and three 128-token replies after warmup. Each request read all 43 tokens.
 TTFT measures native request to first streamed token. Decode counts the remaining
@@ -102,6 +124,19 @@ and live resize check on IQ3, use context 4096 and append
 `--mtp-only --boundary LONG_IDS --reserve 10000`. LONG_IDS contains the 8192-token
 example. The check starts generation at 2036 tokens and compares 48 output IDs.
 Choose the reserve for the card. It must force some expert calls onto the CPU.
+
+For the single-token check use `--compare decode` instead of `--compare attention --mtp-only`.
+This holds the mixer format and attention replay constant. With a boundary file
+and a reserve, it also checks 48 generated tokens after restoring the cache.
+
+In the IQ3 single-token check, both paths produced the same short reply and
+the same 48 IDs across the sparse cutoff. Raising the reserve to 10000 MiB
+reduced the cache from 10240 to 7064 slots. The hybrid request used the CPU
+for 751 of 15360 expert calls and its output changed. Restoring the reserve
+brought back all slots and reproduced all 48 original IDs. Both requests
+reused 2035 tokens. On Compact in the short benchmark, the Windows pressure
+guard trimmed the cache to 10104 slots. Two of three replies matched the
+earlier attention+mix runs. These comparisons are against Poly.
 
 On this separate IQ3 MTP check, attention replay alone raised median decode
 from 144.42 to 165.94 tokens/s. TTFT was 79.36 and 78.28 ms. All three short

@@ -685,6 +685,9 @@ protected:
     /// The same for a layer's tail, whose recording is one for every size unless the architecture has several (a
     /// layer that runs more than once a token, each time with a state of its own).
     virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// Return true after staging any host inputs required to replay this pass
+    /// with dynamic expert placement. False leaves the layer path unchanged.
+    virtual bool prepare_dynamic_pass(int) { return false; }
     /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
     /// the card starts on it while the host launches the second.
     virtual int whole_first_layers() const { return 0; }

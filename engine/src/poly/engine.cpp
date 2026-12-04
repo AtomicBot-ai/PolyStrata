@@ -9362,7 +9362,9 @@ void Engine::run(const int32_t* tokens, int n) {
         if (bell_defer_) {
             if (!moe_card(L, il, m, true, prev_il, prev_pass, can_defer_step(il))) return false;
         } else if (replay && L.card == 1) {
-            replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
+            // A live resize can switch between all GPU and CPU misses. Only the
+            // latter graph rings the host and reads the zero-filled slot table.
+            replayed(L.card_moe, 2 * rec + size_t(bell_), [&] { moe_card(L, il, m); });
         } else if (!moe_card(L, il, m)) {
             return false;
         }
@@ -9376,6 +9378,9 @@ void Engine::run(const int32_t* tokens, int n) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || L.card == 1);
     }
+    // Some architectures can move their host work ahead of a short pass.
+    // They must also check that every routed layer can use the card path.
+    if (!whole && card && replay && !block_pass_) whole = prepare_dynamic_pass(n);
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
     if (whole) {
@@ -9929,7 +9934,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 on_card = card && moe_card(L, il, R, true, step_prev_il, step_prev_pass, can_defer_step(il));
                 rows_of_ = nullptr;
             } else if (card && L.card == 1 && replay) {
-                replayed(L.card_moe, rec, [&] { moe_card(L, il, R); });
+                replayed(L.card_moe, 2 * rec + size_t(bell_), [&] { moe_card(L, il, R); });
             } else {
                 on_card = card && moe_card(L, il, R);
             }

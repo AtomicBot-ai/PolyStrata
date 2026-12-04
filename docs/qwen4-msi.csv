@@ -18,3 +18,6 @@ Q4_K_M-Compact,strata-poly,graphs,0,2048,88.43,87.64,85.84,88.14,0,0,2
 Q4_K_M-Compact,strata-poly,graphs,1,2048,109.63,117.56,101.25,119.58,177,199,3
 Q4_K_M-Compact,strata-poly,attention+mix,0,2048,88.11,130.57,124.03,130.8,0,0,2
 Q4_K_M-Compact,strata-poly,attention+mix,1,2048,103.68,168.97,131.61,170.73,179,199,3
+IQ2_XS,strata-poly,pass+fusion,0,2048,102.96,160.65,154.65,160.8,0,0,1
+IQ3_S,strata-poly,pass+fusion,0,2048,77.46,157.52,152.76,157.55,0,0,1
+Q4_K_M-Compact,strata-poly,pass+fusion,0,2048,85.47,143.06,135.7,143.58,0,0,1

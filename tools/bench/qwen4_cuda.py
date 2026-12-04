@@ -56,6 +56,9 @@ def run(a, mtp, candidate, prompt):
     # Compare replay itself, or keep replay enabled and isolate Qwen4 changes.
     attention = candidate and a.compare != "graphs"
     mix = {"both": "1", "bf16": "bf16"}.get(a.compare, "0") if candidate else "0"
+    decode = a.compare == "decode"
+    if decode:
+        attention, mix = True, "bf16"
     tag = f"mtp{mtp}-{a.compare}{candidate}"
     cmd = [
         a.exe,
@@ -89,6 +92,8 @@ def run(a, mtp, candidate, prompt):
         STRATA_POLY_QWEN4_CUDA_GRAPHS=str(int(candidate or a.compare != "graphs")),
         STRATA_POLY_QWEN4_CUDA_ATTN=str(int(attention)),
         STRATA_POLY_QWEN4_CUDA_MIX=mix,
+        STRATA_POLY_QWEN4_CUDA_PASS=str(int(decode and candidate)),
+        STRATA_POLY_QWEN4_CUDA_QFUSE=str(int(decode and candidate)),
     )
     with (
         (a.out / (tag + ".log")).open("x") as log,
@@ -139,25 +144,30 @@ def run(a, mtp, candidate, prompt):
                 if len(boundary["ids"]) != 48 or (mtp and not boundary["offered"]):
                     raise RuntimeError("boundary request ended early or did not draft")
                 (a.out / (tag + "-boundary.json")).write_text(json.dumps(boundary))
-            if candidate and mtp and a.reserve:
+            if candidate and (mtp or decode) and a.reserve:
                 parked = a.boundary or prompt * max(6, 2 + 129 // len(prompt))
                 if not boundary:
                     generate(p, parked, 16)
                 generate(p, ["42", "43"], 4)
                 small = resize(p, a.reserve)
-                hybrid = generate(p, parked, 16)
+                # Exercise per-layer replay on both sides of a live resize too.
+                length = 48 if decode and boundary else 16
+                hybrid = generate(p, parked, length)
                 generate(p, ["45", "46"], 4)
                 restored = resize(p, "")
-                again = generate(p, parked, 16)
+                again = generate(p, parked, length)
                 print("resize", small, restored, hybrid, again, flush=True)
                 if boundary:
                     print(
-                        "restored first 16 IDs match",
-                        again["ids"] == boundary["ids"][:16],
+                        "restored IDs match",
+                        again["ids"] == boundary["ids"][:length],
                         flush=True,
                     )
+                if decode and boundary and again["ids"] != boundary["ids"][:length]:
+                    raise RuntimeError("restored output differs")
                 if not (
-                    small < restored
+                    len(hybrid["ids"]) == len(again["ids"]) == length
+                    and small < restored
                     and hybrid["gpu"] < hybrid["total"]
                     and min(hybrid["reused"], again["reused"]) >= len(parked) - 1
                 ):
@@ -180,9 +190,9 @@ if __name__ == "__main__":
     ap.add_argument("--prompt-batch", type=int)
     ap.add_argument(
         "--compare",
-        choices=("graphs", "attention", "both", "bf16"),
+        choices=("graphs", "attention", "both", "bf16", "decode"),
         default="graphs",
-        help="compare graphs against direct execution, or attention, both, or BF16 against graphs",
+        help="compare graphs against direct execution, or attention, both, or BF16 against graphs. decode compares single-token replay and fusion against attention + BF16",
     )
     ap.add_argument(
         "--resident",
@@ -219,9 +229,12 @@ if __name__ == "__main__":
         ap.error("context too small for the requested measurement")
     if a.samples < 1 or (a.reserve and fixed):
         ap.error("use positive samples and a dynamic cache for resizing")
+    if a.compare == "decode" and a.mtp_only:
+        ap.error("decode requires drafting off")
     a.out.mkdir()
     failed = False
-    for mtp in (1,) if a.mtp_only else (0, 1):
+    modes = (0,) if a.compare == "decode" else (1,) if a.mtp_only else (0, 1)
+    for mtp in modes:
         (base, before), (replay, after) = [run(a, mtp, g, prompt) for g in (0, 1)]
         if before:
             same = before["ids"] == after["ids"]
@@ -234,7 +247,8 @@ if __name__ == "__main__":
         ]
         if a.samples > 1:
             print("repeatable within each mode", stable, flush=True)
-        failed |= fixed and (not all(matches) or not all(stable))
+        resident = all(r["gpu"] == r["total"] for r in base + replay)
+        failed |= (fixed or (a.compare == "decode" and resident)) and (not all(matches) or not all(stable))
     if failed:
         raise SystemExit(
             "outputs differ; inspect repeatability, placement and boundary results"
