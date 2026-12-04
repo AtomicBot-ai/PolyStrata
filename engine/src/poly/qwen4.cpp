@@ -39,6 +39,7 @@ void Qwen4::load_geometry() {
     opt_.window = opt_.draft ? 2 : 1;
     opt_.draft_vocab = 0;
 #if defined(STRATA_GPU_METAL)
+    trace_draft_ = std::getenv("STRATA_POLY_QWEN4_TRACE") != nullptr;
     const char* pieces = std::getenv("STRATA_POLY_QWEN4_METAL_PIECES");
     metal_piecewise_ = opt_.qwen4_metal_fast || (opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0);
     opt_.graphs = opt_.graphs && opt_.metal_optimize;
@@ -284,12 +285,20 @@ bool Qwen4::resident_step(const Layer& l, int n) const {
            l.sh_down.type == l.sh_gate.type && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
 }
 
+void Qwen4::clear_arch_graphs() {
+    // The draft has its own indirect table outside the trunk. Drop the
+    // dependency list before retiring pieces, even if addresses get reused.
+    last_draft_slots_.clear();
+    if (draft_slots_)
+        ck(gpu::metal::register_indirect(draft_slots_, nullptr, 0), "clear draft dependencies");
+}
+
 bool Qwen4::metal_submit_after_layer(int il) const {
     // Give Metal the first layer immediately. As the GPU falls behind the
     // encoder, larger batches amortize submission. Keep the last layers
     // together with the output head. No host wait or change to slot ownership.
     return (il == 0 || il == 3 || il == 11 || il == 23) && metal_piecewise_ && opt_.metal_optimize &&
-           iq2_experts(layers_[il]);
+           (iq2_experts(layers_[il]) || (draft_ && (iq3_experts(layers_[il]) || compact_experts(layers_[il]))));
 }
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
@@ -555,11 +564,11 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         // Their final sum can still share the Compact residual kernel.
         if (iq3_experts(l))
             kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
-        const bool pair = n == 2 && l.sh_gate.type != q8;
+        const bool pair = n == 2 && (metal_piecewise_ || l.sh_gate.type != q8);
         q4_dispatch(
             st_, pair ? 193 : n * 193,
             Q4SharedArgs{{xn_, l.gate_inp.p, b.sh_gate_inp.p, l.sh_gate.p, l.sh_up.p, rl_, sg_, h_}, clamp_shexp_[il]},
-            l.sh_gate.type == q8 ? "q4_shared"
+            l.sh_gate.type == q8 ? (pair ? "q4_shared_pair" : "q4_shared")
             : pair               ? "q4_shared_q6_pair"
                                  : "q4_shared_q6",
             128);
@@ -617,7 +626,8 @@ void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     if (first < n) {
         draft_embeddings(tokens + first, pos_ + first, n - first);
-        project_draft(first, n - first, staged_ids_ && !kv_ring(), first);
+        // A committed draft row only supplies K/V and the sparse index.
+        project_draft(first, n - first, draft_card_picks() && !kv_ring(), first);
     }
     ck(cudaMemcpyAsync(hn_, hn_ + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
        "keep MTP residual");
@@ -632,7 +642,20 @@ void Qwen4::draft_step(int32_t token, int i) {
 }
 
 bool Qwen4::joined_draft(const int32_t* tokens) {
-    if (!pair_plan_enabled() || pos_ + 2 > 2052 || buf_rows_ < 2 || !resident_draft()) return false;
+#if defined(STRATA_GPU_METAL)
+    // Metal submits live positions, including sparse attention. Keep a
+    // pair that straddles the dense/sparse boundary on the ordinary path.
+    if (!draft_card_picks() || pos_ == 2051) return false;
+#else
+    if (!pair_plan_enabled() || pos_ + 2 > 2052) return false;
+#endif
+    if (buf_rows_ < 2 || !resident_draft()) return false;
+#if defined(STRATA_GPU_METAL)
+    if (trace_draft_ && !traced_join_[pos_ >= 2052]) {
+        std::fprintf(stderr, "Qwen4 Metal joined draft at %lld\n", (long long)pos_);
+        traced_join_[pos_ >= 2052] = true;
+    }
+#endif
     draft_embeddings(tokens, pos_, 2);
     run_draft(true, 2);
     return true;
@@ -642,13 +665,26 @@ bool Qwen4::resident_draft() {
     auto& l = layers_[n_layer_];
     // The draft layer is outside the trunk slot table. Only use its own
     // indirect table while every expert is resident. Refresh after a resize.
+#if defined(STRATA_GPU_METAL)
+    if (!d_slots_ || card_rows() < n_used_) return false;
+#else
+    // CUDA records the dense attention path with a device position.
+    if (pos_ >= 2052) return false;
+#endif
     const bool resident = draft_slots_ && all_cached() && l.slot.size() == size_t(n_expert_) && !kv_ring() &&
-                          pos_ < 2052 && !opt_.dump && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
+                          !opt_.dump && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
                           kernels::native_mmvq_ids_supported((int) l.u_type) &&
                           kernels::native_mmvq_ids_supported((int) l.d_type);
     if (resident && last_draft_slots_ != l.slot) {
         last_draft_slots_ = l.slot;
         h2d(draft_slots_, last_draft_slots_.data(), last_draft_slots_.size() * sizeof(void*));
+#if defined(STRATA_GPU_METAL)
+        const std::vector<const void*> refs(l.slot.begin(), l.slot.end());
+        ck(gpu::metal::register_indirect(draft_slots_, refs.data(), refs.size()),
+           "draft expert dependencies");
+        if (trace_draft_)
+            std::fprintf(stderr, "Qwen4 Metal refreshed draft slots\n");
+#endif
     }
     return resident;
 }
@@ -690,7 +726,11 @@ void Qwen4::run_draft(bool resident, int rows) {
     };
     if (resident) {
         tok_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+        step();
+#else
         replay_resident_draft(step, rows);
+#endif
         stats_.gpu_experts += n_used_;
     } else step();
 }
@@ -719,7 +759,7 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
-    if (pass_replay_ && draft_) {
+    if (draft_card_picks()) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         const char* group = std::getenv("STRATA_POLY_QWEN4_CUDA_GROUP");
         if (group && std::strcmp(group, "1") == 0) {
@@ -728,7 +768,9 @@ void Qwen4::alloc_caches() {
         }
 #endif
         draft_slots_ = static_cast<void**>(dmalloc(n_expert_ * sizeof(void*), "Qwen4 draft slots"));
+#if !defined(STRATA_GPU_METAL)
         staged_ids_ = static_cast<float*>(dmalloc(4 * sizeof(float), "Qwen4 verification histories"));
+#endif
     }
     if (fuse_quant_) {
         // One counter per Q8 block. Strata's last writer resets each counter.

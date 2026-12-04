@@ -863,8 +863,13 @@ kernel void q4_shared_impl(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thre
         } else
             for (uint j = lane; j < 64; j += 32) {
                 uint off = (row * 64 + j) * 17;
-                g.x += q4_q8_dot(a.gate + off, x + 8 * j);
-                u.x += q4_q8_dot(a.up + off, x + 8 * j);
+                if (Pair) {
+                    g += q4_pair_dot(a.gate + off, x + 8 * j, 512);
+                    u += q4_pair_dot(a.up + off, x + 8 * j, 512);
+                } else {
+                    g.x += q4_q8_dot(a.gate + off, x + 8 * j);
+                    u.x += q4_q8_dot(a.up + off, x + 8 * j);
+                }
             }
         g = min(simd_sum(g), a.limit);
         u = clamp(simd_sum(u), -a.limit, a.limit);
@@ -902,6 +907,7 @@ kernel void q4_shared_impl(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thre
 }
 
 template [[host_name("q4_shared")]] kernel decltype(q4_shared_impl<false, false>) q4_shared_impl<false, false>;
+template [[host_name("q4_shared_pair")]] kernel decltype(q4_shared_impl<false, true>) q4_shared_impl<false, true>;
 template [[host_name("q4_shared_q6")]] kernel decltype(q4_shared_impl<true, false>) q4_shared_impl<true, false>;
 
 template [[host_name("q4_shared_q6_pair")]] kernel decltype(q4_shared_impl<true, true>) q4_shared_impl<true, true>;

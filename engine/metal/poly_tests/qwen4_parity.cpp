@@ -52,7 +52,7 @@ int shared(g::Stream s, bool six, bool pair = false) {
     scalar.put(router.data() + 256 * 2048, 2048 * 4);
     q4_dispatch(s, pair ? 193 : 386,
                 Q4SharedArgs{{input.ptr, r.ptr, scalar.ptr, gate.ptr, up.ptr, scores.ptr, sg.ptr, hidden.ptr}, .3f},
-                pair  ? "q4_shared_q6_pair"
+                pair  ? (six ? "q4_shared_q6_pair" : "q4_shared_pair")
                 : six ? "q4_shared_q6"
                       : "q4_shared",
                 128);
@@ -266,6 +266,8 @@ int main(int argc, char** argv) {
     ck(g::stream_create(&s));
     const std::string_view which = argc == 2 ? argv[1] : "all";
     int bad = 0;
+    if (which == "all" || which == "shared-q8-pair")
+        bad += shared(s, false, true);
     if (which == "all" || which == "shared")
         bad += shared(s, false) + shared(s, true) + shared(s, true, true);
     if (which == "all" || which == "gdn")
@@ -282,7 +284,7 @@ int main(int argc, char** argv) {
         bad += hc(s);
     if (which == "all" || which == "iq") bad += hc(s, true);
     if (which == "all" || which == "iq" || which == "q6") bad += dense_k(s);
-    if (which != "route" && which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" &&
+    if (which != "shared-q8-pair" && which != "route" && which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" &&
         which != "gdn" && which != "experts" && which != "attention" && which != "hc")
         throw std::runtime_error("unknown Qwen4 case");
     ck(g::stream_destroy(s));

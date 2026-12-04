@@ -573,6 +573,59 @@ With MTP, raising the reserve to 31000 MiB released 6495 of 10496 slots in
 all slots in 3.86 seconds. Both requests reused 257 prompt tokens and produced
 the same 16 tokens as the full-cache control.
 
+### Joining accepted MTP steps on Metal
+
+Use the same `--qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0` options.
+For greedy generation the GPU can pick the verified tokens. When both tokens
+are accepted, the draft already has the first KV row. Poly can write the
+remaining row and start the next prediction together. Only the last row needs
+the draft experts and vocabulary projection. A committed row with no prediction
+only updates the index and KV. Two verification rows also share router weights
+and Q8 shared expert reads where the weight layout permits.
+
+CUDA replays a graph for short contexts. Metal submits the current positions
+directly, including sparse attention. A pair crossing the sparse cutoff, a KV
+allocation boundary or a partial expert cache uses separate steps. Rejection
+keeps the ordinary recurrent snapshot rollback. The draft's indirect table
+is rebuilt from the current 256 slots after a resize. No extra expert weights
+are pinned. Set `STRATA_POLY_QWEN4_TRACE=1` to log table refreshes and the first
+joined position in each attention regime.
+
+On M4 Max with 48 GiB, these are development medians against the published
+`77b5068f3` build. Each mode used five greedy 43-to-128 requests, an intervening
+two-token input, FP16 KV, mmap PLE, context 9216, prompt batch 64, polling and
+incremental placement. Decode uses the streamed interval after the first token.
+The short runs preceded the extension to sparse positions. All 128 output IDs
+matched the reference in every run for the same quant.
+
+| AtomicChat GGUF | Previous tokens/s | Joined tokens/s | Previous TTFT (ms) | Joined TTFT (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XS | 121.94 | 128.21 | 234.6 | 229.9 |
+| IQ3_S | 109.86 | 116.66 | 237.1 | 233.7 |
+| Q4_K_M-Compact | 114.97 | 119.13 | 241.6 | 246.8 |
+
+Timing varies between runs. An earlier IQ2 build reached 131.38 on the same
+machine. A separate trial grouping matching IQ2 expert IDs across both rows
+gave 128.62 versus 128.21, too close to justify the additional kernels.
+
+To compare rollback and the transition to sparse attention, use a reference
+binary that accepts the same flags. The check requires full GPU placement.
+
+```sh
+python3 tools/bench/qwen4_joined.py "$REFERENCE" "$POLY" "$GGUF" "$PACK/tokenizer"
+```
+
+On Compact the 2048-token check joined at positions 2049 and 2054,
+accepted 106 of 143 proposals and matched all 256 reference output IDs.
+Streamed decode was 76.0 on the reference and 98.8 tokens/s on the new
+build. This was one run per build and includes warmup effects. The earlier
+warm Compact run below already reached 99.5, so this check establishes
+correctness across the cutoff rather than a sustained speedup.
+
+The separate 8192-token Compact resize check fell back to mixed CPU/GPU
+placement, recovered all 10496 slots, joined at position 8194 and reused
+8191 prompt tokens. All 16 continuation IDs matched after restoration.
+
 ### Metal prefill after the expert cache grows
 
 With the pieces switch above, growth now puts experts of the same layer and

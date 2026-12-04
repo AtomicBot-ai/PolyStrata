@@ -22,6 +22,8 @@ class Qwen4 final : public Qwen35 {
     void alloc_caches() override;
 #if defined(STRATA_GPU_METAL)
     bool route_card(int, int, int32_t*, float*) override;
+    bool trace_draft_ = false, traced_join_[2] = {};
+    void clear_arch_graphs() override;
     bool metal_submit_after_layer(int) const override;
     bool resident_step(const Layer&, int) const;
     bool metal_sum_in_tail(const Layer& l, int n) const override { return resident_step(l, n); }
@@ -77,7 +79,13 @@ class Qwen4 final : public Qwen35 {
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
-    bool draft_card_picks() const override { return pass_replay_ && draft_; }
+    bool draft_card_picks() const override {
+#if defined(STRATA_GPU_METAL)
+        return draft_ && metal_piecewise_ && opt_.metal_optimize && !opt_.dump;
+#else
+        return pass_replay_ && draft_;
+#endif
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     bool paired_products(const Layer&, int, int, const void* const*) override;
     unsigned traced_groups_ = 0;
