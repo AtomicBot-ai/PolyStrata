@@ -18,6 +18,9 @@ def check(args, bounded, live=False):
            "--ple-io", "mmap", "--ram-experts-mib", "1024" if bounded else "-1",
            "--cpu-share", "0", "--expert-swaps", "0", "--conversation-cache-mib", "0",
            "--vram-reserve-mib", "512"]
+    if bounded and args.pressure_floor_mib is not None:
+        env["STRATA_POLY_QWEN4_TRIM"] = "1"
+        cmd.extend(["--conversation-cache-min-free-mib", str(args.pressure_floor_mib)])
     if not live:
         env.update(STRATA_GPU_EXPERTS="2304", STRATA_FREEZE_EXPERTS="1")
     answers = []
@@ -55,6 +58,8 @@ def main():
     parser.add_argument("model")
     parser.add_argument("fixture", type=Path, help="space-separated Qwen4 token IDs")
     parser.add_argument("--only", choices=("parity", "resize"))
+    parser.add_argument("--pressure-floor-mib", type=int,
+                        help="exercise Windows ranked trimming in the bounded run with this host RAM floor")
     args = parser.parse_args()
     args.ids = args.fixture.read_text().split()
     if len(args.ids) < 127:

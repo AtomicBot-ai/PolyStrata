@@ -599,11 +599,14 @@ struct Session {
         if (!ram_policy->should_poll(now, force)) return;
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
+        // A user cap can bind even with abundant physical RAM. Keep the
+        // full release path in that case and disable automatic readmission.
+        const uint64_t recover = strata::core::memory_limit_bytes() ? 0 : ram_policy->recover_bytes();
         if (!decision.under_pressure) {
-            engine.note_host_ram_ok();
+            engine.note_host_ram_ok(recover);
             return;
         }
-        const size_t eng_freed = engine.shrink_host_ram();
+        const size_t eng_freed = engine.shrink_host_ram(recover);
         const size_t evicted = kept.evict_to_ram_budget(ram_policy->soft_floor_bytes());
         if (eng_freed > 0 && evicted == 0) {
             std::fprintf(stderr,

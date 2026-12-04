@@ -489,8 +489,8 @@ public:
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
-    void note_host_ram_ok();
-    size_t shrink_host_ram();
+    void note_host_ram_ok(uint64_t recover_bytes = 0);
+    size_t shrink_host_ram(uint64_t recover_bytes = 0);
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1555,6 +1555,7 @@ protected:
     bool pool_queue_misses(const Layer&, int il, const CpuExpert*, int n, uint8_t* late);
     void pool_wait(const Layer&, int il, const CpuExpert&);
     bool pool_bells_ = false;
+    bool trim_ranked_ = false, restore_kept_ = false;
     void pool_read(const Layer& L, PoolRead& r);
     void pool_fill();
     int first_moe_layer() const;

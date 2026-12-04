@@ -23,7 +23,7 @@ multiple GPUs are outside this port.
 ## Experimental CUDA settings for small machines
 
 Tested on Windows with Qwen4-35B-A3B AD-IQ2_XS, an RTX 4070 Laptop with 8 GiB
-of VRAM and Windows booted with 16 GiB of RAM. Both switches below default to off.
+of VRAM and Windows booted with 16 GiB of RAM. The switches below default to off.
 
 * `STRATA_POLY_QWEN4_PARALLEL_PLE=1` lets the CPU workers fetch the 16 independent
   parts of a mapped embedding row together. It does not lock the table in RAM.
@@ -33,6 +33,22 @@ of VRAM and Windows booted with 16 GiB of RAM. Both switches below default to of
   using each missing slot. The normal RAM budget and VRAM resizing still apply.
   Look for `bounded expert pool replay enabled` at startup. With all experts
   mapped or resident, the bounded path is unnecessary.
+* `STRATA_POLY_QWEN4_TRIM=1` requires bounded replay on Windows CUDA.
+  Windows can run low on commit (space to back private allocations) while
+  physical RAM is still available. Discarding clean GGUF pages cannot
+  free private commit. This option keeps those pages eligible while there
+  is enough physical RAM. Private buffers and parked conversations still
+  respond to both limits. An explicit process memory cap keeps full eviction.
+  The expert RAM budget and GPU pressure checks stay in effect.
+
+  Under physical pressure the worker stops warming the mapping and asks
+  Windows to release the least used pages first. It checks available RAM
+  about every 64 MiB until it reaches the existing recovery threshold or
+  runs out of eligible pages. Windows controls actual residency. After
+  pressure clears, if the entire mapped allowance fits above that threshold,
+  the worker can readmit experts on demand. A long prompt can also rebuild
+  placement. The emergency release inside that rebuild still drops all
+  eligible pages when physical memory is below the hard floor.
 
 Use a separate writable profile per model. The engine updates the counts after
 requests. If you already have a learned profile, keep it. For a fresh install,
@@ -66,6 +82,11 @@ For a targeted check, run `python tools/bench/qwen4_pool.py EXE GGUF IDS` with
 at least 127 space-separated token IDs. It checks live cache shrink and growth
 separately from token equality with fixed placement and GPU-only prompt experts.
 
+Add `--pressure-floor-mib 14000` to that check to exercise eviction on
+the 16 GiB Legion. This enables ranked trimming in its bounded process.
+Check stderr for `trim mapped experts` and actual pressure events. Choose
+the floor for the machine. A machine with ample free RAM may never trim.
+
 ### Legion measurements
 
 One run per setting, RTX 4070 Laptop 8 GiB, i7-14700HX, 15.73 GiB visible
@@ -87,6 +108,31 @@ With the profile alone and 1024 MiB the 2K run reached 42.22 tokens/s.
 At 32K the largest sampled process working set during decode was 5.25 GiB
 with the experimental Auto run and 9.26 GiB with all CPU experts mapped.
 These samples exclude the GPU and do not measure the system file cache.
+
+### Windows memory pressure
+
+On the same Legion, with both original switches, the seed, a fixed
+3691 MiB expert budget and an intentionally high
+`--conversation-cache-min-free-mib 6300`, one run per build gave the
+following results. The second build enabled `STRATA_POLY_QWEN4_TRIM=1`.
+
+| Policy | Decode 2K / 32K (tokens/s) | TTFT 2K / 32K (s) | Sampled decode working set 2K / 32K (GiB) |
+|---|---:|---:|---:|
+| Full release | 52.58 / 46.07 | 2.467 / 34.090 | 4.13 / 3.10 |
+| Ranked release | 59.08 / 51.95 | 2.522 / 33.799 | 4.41 / 4.58 |
+
+The worker retained more mapped weights within the same allowance.
+Each working set is the largest of five samples. MTP acceptance differed.
+This is a pressure test. It does not establish a speedup with ample memory.
+With a 14000 MiB test floor the live GPU cache went from 3568 to 2814
+to 3907 slots. A separate fixed-placement run matched all 96 output IDs
+against unrestricted mapping. These checks did not isolate lazy readmission
+after host pressure clears.
+
+With the normal host floor and Auto, ranked release selected 4062 MiB
+and reached 60.89 / 56.41 tokens/s with TTFT of 2.341 / 33.860 s.
+Sampled working sets reached 4.90 / 5.14 GiB. The earlier Auto run used
+a different budget, so use the fixed-budget pair above to compare policies.
 
 ## Memory and guesses
 

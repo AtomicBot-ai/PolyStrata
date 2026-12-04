@@ -4735,6 +4735,11 @@ void Engine::load(const Options& o) {
             const char* replay = std::getenv("STRATA_POLY_QWEN4_POOL_REPLAY");
             pool_bells_ = replay && std::strcmp(replay, "1") == 0 && opt_.qwen4_mtp && paired_bells() &&
                           h_bell_ && !split_ && !ecard_ && !opt_.lock_experts && opt_.defer_rank < 0;
+#if defined(_WIN32)
+            const char* trim = std::getenv("STRATA_POLY_QWEN4_TRIM");
+            trim_ranked_ = pool_bells_ && trim && std::strcmp(trim, "1") == 0;
+#endif
+            if (trim_ranked_) std::fprintf(stderr, "Qwen4 CUDA: trim mapped experts by physical RAM pressure\n");
             if (pool_bells_) std::fprintf(stderr, "Qwen4 CUDA: bounded expert pool replay enabled\n");
 #endif
             // The ordinary host router prefetches the next layer's top eight.
@@ -5760,12 +5765,37 @@ void Engine::set_host_min_free_bytes(uint64_t bytes) {
     if (next_) next_->set_host_min_free_bytes(bytes);
 }
 
-void Engine::note_host_ram_ok() {
+void Engine::note_host_ram_ok(uint64_t recover_bytes) {
     host_pages_dropped_ = false;
-    if (next_) next_->note_host_ram_ok();
+    if (next_) next_->note_host_ram_ok(recover_bytes);
+    if (!restore_kept_ || in_read_ || !recover_bytes) return;
+    const size_t budget = size_t(opt_.ram_experts_mib) << 20;
+    const size_t mapped = budget - std::min(budget, pool_bytes_);
+    const size_t avail = ram_available();
+    if (avail < recover_bytes || avail - recover_bytes < mapped) return;
+
+    // Restore eligibility only. Each mapped expert faults in on demand. Keep
+    // surviving entries charged and avoid duplicating a live pool slot.
+    const auto wanted = ram_keep();
+    const auto bytes = [&](size_t x) {
+        const Layer& l = layers_[x / n_expert_];
+        return l.gu2() + l.d_bytes;
+    };
+    std::lock_guard<std::mutex> lock(swap_m_);
+    size_t room = mapped;
+    for (size_t x = 0; x < kept_.size(); ++x)
+        if (kept_[x]) room -= std::min(room, bytes(x));
+    const size_t before = room;
+    for (size_t x = 0; x < kept_.size(); ++x) {
+        if (!wanted[x] || kept_[x] || pool_of_[x] >= 0 || bytes(x) > room) continue;
+        kept_[x] = 1;
+        room -= bytes(x);
+    }
+    restore_kept_ = false;
+    std::fprintf(stderr, "Qwen4 CUDA: restored %zu MiB of mapped expert budget on demand\n", (before - room) >> 20);
 }
 
-size_t Engine::shrink_host_ram() {
+size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
     size_t freed = 0;
     if (!in_read_) {
         OnCard here(device_, split_);
@@ -5786,7 +5816,24 @@ size_t Engine::shrink_host_ram() {
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
     if (!kept_.empty()) {
         std::lock_guard<std::mutex> l(swap_m_);
-        for (size_t il = 0; il < layers_.size(); ++il) {
+        const auto release = [&](size_t x) {
+            const Layer& L = layers_[x / ne];
+            const int e = int(x % ne);
+            expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
+                drop_pages(p, n);
+                freed += n;
+            });
+            if (pool_) kept_[x] = 0;
+            if (trim_ranked_) restore_kept_ = true;
+        };
+        // Windows commit pressure also triggers the caller. Clean, read-only
+        // GGUF pages consume physical RAM but dropping them cannot return
+        // private commit. Private buffers above and parked chats in the
+        // caller still respond to both limits. A zero target forces a trim.
+        const bool ranked = recover_bytes && trim_ranked_;
+        const bool enough = ranked && ram_available() >= recover_bytes;
+        std::vector<size_t> cold;
+        for (size_t il = 0; !enough && il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
             if (!L.moe) continue;
             for (int e = 0; e < n_expert_; ++e) {
@@ -5794,11 +5841,26 @@ size_t Engine::shrink_host_ram() {
                 if (L.slot[(size_t) e] || !kept_[x]) continue;
                 if (locks_ready && !locked_.empty() && locked_[x]) continue;
                 if (has_cold_lut((int) il, e)) continue;
-                expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
-                    drop_pages(p, n);
-                    freed += n;
-                });
-                if (pool_) kept_[x] = 0;
+                if (ranked) cold.push_back(x);
+                else release(x);
+            }
+        }
+        if (ranked && !cold.empty()) {
+            map_quit_.store(true, std::memory_order_relaxed);
+            // Use the same priorities as ram_keep(), coldest first. Dropping
+            // mapped pages is advisory. Only the OS can tell us when to stop.
+            const auto rank = [&](size_t x) {
+                return std::make_pair(recent_.empty() ? 0.f : recent_[x],
+                                      (prior_.empty() ? 0 : prior_[x]) + use_[x]);
+            };
+            std::sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return rank(a) < rank(b); });
+            size_t check = freed;
+            for (size_t x : cold) {
+                if (freed >= check) {
+                    if (ram_available() >= recover_bytes) break;
+                    check = freed + (64u << 20);
+                }
+                release(x);
             }
         }
     } else if (!bounded_pinned_ && !host_pages_dropped_) {
@@ -6347,6 +6409,7 @@ void Engine::rekeep() {
     {
         std::lock_guard<std::mutex> l(swap_m_);   // the follower looks at it (follow_loop())
         kept_.swap(was);
+        restore_kept_ = false;
     }
     // The page work goes to the read threads behind their reads, in pieces of 4 MiB, and the answer starts at once:
     // its first call waited for it.  An expert of the new kept_ that a call meets first is faulted in by it.
