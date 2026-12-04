@@ -57,13 +57,19 @@ cd "$ROOT"
 export STRATA_COMMIT=${STRATA_COMMIT:-$BUILD_ID}
 export CMAKE_BUILD_PARALLEL_LEVEL=$JOBS
 
+poly=OFF
+targets=(strata)
+if [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
+  poly=ON
+  targets+=(strata-poly)
+fi
 if has engine; then
   echo "== metal engine build (strata)"
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
   nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" $GGML \
-      -DSTRATA_BUILD_ID="$BUILD_ID" > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
-  nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" strata > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
+      -DSTRATA_METAL_POLY="$poly" -DSTRATA_BUILD_ID="$BUILD_ID" > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
+  nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" "${targets[@]}" > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
   tail -3 "$WORK/metal-build.log"
 fi
 
@@ -80,6 +86,10 @@ if has pkg; then
   [ -f "$QUANT" ] && grep -q "^#ifndef GGML_COMMON_DECL$" "$QUANT" || { echo "$QUANT is missing or is not the header text"; exit 1; }
   rm -rf "$STAGE"; mkdir -p "$STAGE/metal/kernels" "$STAGE/metal/engine-msl" "$STAGE/metal/data"
   cp "$BUILD/strata" "$STAGE/"
+  if [ "$poly" = ON ]; then
+    cp "$BUILD/strata-poly" "$STAGE/"
+    cp engine/metal/src/poly/*.metal "$STAGE/metal/"
+  fi
   cp "$WORK/vision-out/strata-vision" "$STAGE/"                 # BEFORE package_engine.py: it takes strata-vision from --src
   cp engine/metal/kernels/*.metal "$STAGE/metal/kernels/"
   cp engine/metal/src/engine/msl/*.metal "$STAGE/metal/engine-msl/"

@@ -94,3 +94,28 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 - **Mac packaging tests:** the first DMG self-test (8/8) and the engine's 17 kernel-parity suites ran on an Apple M4 GPU in a 16 GiB Mac, with service stand-ins for signing.
   Later inference measurements on larger Macs are in [MAC.md](../../docs/MAC.md).
 - **Intel Arc:** official since 0.1.40.2. The 2026-10 B70 tests used the source build, not the engine package. `sycl/setup_intel.py` (Docker) remains the source-build route.
+
+## Atomic fork engine releases
+
+In AtomicBot-ai/PolyStrata, pull requests that touch engine builds produce five downloadable native engine archives in
+the **Atomic engine archives** workflow. Each includes the engine, picture reader and runtime dependencies. The Mac Metal
+and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contain the original `strata` engine and cover older NVIDIA cards.
+Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.
+Model weights and Terminal are separate downloads.
+
+To release, a repository administrator tags a commit on `main` as `atomic-v<engine version>-r<N>`, using the project
+version in `engine/CMakeLists.txt` and a new positive revision. Example tag for engine 0.1.66 is `atomic-v0.1.66-r1`.
+Configure the `codesign` GitHub environment to accept only protected `atomic-v*` tags. It uses the existing Atomic
+`APPLE_CERTIFICATE` (base64 PKCS#12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_ID` and `APPLE_PASSWORD` secrets,
+and the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_KEY_VAULT` and `AZURE_CODESIGN_CERT` variables. Azure federates
+the repository's OIDC subject for this environment. Only tagged releases sign binaries and submit the Mac code to Apple's notary service.
+
+Download `manifest.json` from the GitHub Release to select a target and find its asset name, engine version, source commit,
+executable paths, byte length and SHA-256. `SHA256SUMS` covers the same final archives. Each archive unpacks directly into
+the engine directory. Development checks build and inspect packages without loading models. Real inference on supported
+hardware is a separate pre-release check.
+
+From the repository root, `make build` queues all five unsigned archives from remote `main` and `make status` prints
+recent runs with their links. Both commands use your authenticated GitHub CLI. To publish signed archives, an administrator
+runs `make release REV=1` (or the next unused revision). This reads the engine version at the current remote main commit and
+creates its release tag. Reusing an existing revision fails without moving the tag.
