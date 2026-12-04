@@ -125,5 +125,12 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 #else
 namespace strata::poly {
 void q4_run(void* stream, unsigned groups, Q4Args a);
+#if !defined(STRATA_USE_HIP)
+struct Q4PairPlan {
+    unsigned long long ptr[16];
+    int count, start[17], dst[16], token[16];
+};
+void q4_plan_pair(void* stream, Q4PairPlan* plan, const void* const* slots, const int* ids, int entries);
+#endif
 } // namespace strata::poly
 #endif

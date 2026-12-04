@@ -556,7 +556,7 @@ struct Session {
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
-    Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    Guesses usual_guesses, hybrid_guesses;
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
@@ -763,15 +763,22 @@ struct Session {
             return false;
         };
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
+        // draft block that guesses a token at a time unless the family opts in: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).
+        // CPU misses can make drafting temporarily unprofitable. Keep the
+        // GPU timing history when a Qwen4 conversation returns to full VRAM.
+        const bool hybrid = engine.draft_card_picks() && engine.cached_experts() < engine.total_experts();
+        Guesses& guesses = hybrid ? hybrid_guesses : usual_guesses;
         const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+            Sampler::greedy(s) && !follow && !reads_logits &&
+            (!engine.drafts() || engine.guesses_at_once() || engine.draft_card_picks());
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
+            int joined_token = -1;
+            float joined_prob = 0;
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
@@ -835,12 +842,17 @@ struct Session {
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
-                            d[n_d] = engine.draft(from, n_d, &p);
-                            if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            const bool ready = n_d == 0 && joined_token >= 0;
+                            if (ready) {
+                                d[n_d] = joined_token;
+                                p = joined_prob;
+                            } else d[n_d] = engine.draft(from, n_d, &p);
+                            if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at))) break;
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
+                joined_token = -1;
                 if (use.t == 1) {
                     engine.clear_fused_draft();
                     if (card_picks) engine.eval_picks();
@@ -867,13 +879,16 @@ struct Session {
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
                 while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
-                engine.keep(right + 1);
+                if (card_picks && engine.draft_card_picks() && more && !use.lookup && right == 1 &&
+                    r.produced + 1 < max_new)
+                    joined_token = engine.keep_predict(2, t, &joined_prob);
+                else engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                               count(use.t, right + 1, joined_token >= 0 || engine.fused_draft_ready()));
                 if (!more) break;
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;

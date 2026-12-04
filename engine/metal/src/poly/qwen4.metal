@@ -34,6 +34,9 @@ struct Q4Args {
 ENTRY {
 #ifndef __METAL_VERSION__
     unsigned i = threadIdx.x, b = blockIdx.x;
+    // CUDA graph replay supplies the live window position for index updates.
+    if ((a.op == 6 || a.op == 7) && a.v)
+        a.pos = int(*reinterpret_cast<const long long*>(a.v));
 #endif
     LOCAL float tmp[256];
     const unsigned h = b % 4, t = b / 4, base = b * 2048;

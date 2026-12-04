@@ -1577,10 +1577,16 @@ bool Qwen35::route_card(int, int n, int32_t* ids, float* w) {
 
 // The shared expert, times the sigmoid of its own gate.  It runs on the GPU while the host routes.
 void Qwen35::moe_shared(const Layer& L, int il, int n) {
+    shared_with_router(L, il, n, false);
+}
+
+void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
-    lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+    const Dev& gate = blocks_[(size_t) il].sh_gate_inp;
+    if (route) lin_pair(L.gate_inp, gate, xn_, rl_, sg_, n, xq_);
+    else lin(gate, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 }
 

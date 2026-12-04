@@ -7462,7 +7462,8 @@ bool Engine::card_moe(int n) {
 // moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
-bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
+bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur,
+                      const void* const* resident) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
@@ -7471,7 +7472,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     }
     L.card = 1;
     const int rr = n * n_used_;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const void* const* table = resident ? resident : d_slots_ + (size_t) il * n_expert_;
     [[maybe_unused]] const bool rings = bell_ && n >= 1;
 #if !defined(STRATA_GPU_METAL)
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
@@ -7495,6 +7496,23 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #else
     if (opt_.metal_optimize && n <= 2 && metal_decode_experts(L, il, n, table)) return true;
 #endif
+    if (n > 2 || !paired_products(L, il, n, table)) card_products(L, il, n, table);
+#if defined(STRATA_GPU_METAL)
+    if (metal_sum_in_tail(L, n)) return true;
+#endif
+    if (moe_sum_later(n)) moe_left_ = true;
+    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+#if !defined(STRATA_GPU_METAL)
+    if (rings) {
+        if (defer_active) bell_apply_deferred(prev_il, prev_pass, il, n);
+        else bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
+    }
+#endif
+    return true;
+}
+
+void Engine::card_products(const Layer& L, int il, int n, const void* const* table) {
+    const int rr = n * n_used_;
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if !defined(STRATA_GPU_METAL)
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
@@ -7522,18 +7540,6 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
-#if defined(STRATA_GPU_METAL)
-    if (metal_sum_in_tail(L, n)) return true;
-#endif
-    if (moe_sum_later(n)) moe_left_ = true;
-    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
-#if !defined(STRATA_GPU_METAL)
-    if (rings) {
-        if (defer_active) bell_apply_deferred(prev_il, prev_pass, il, n);
-        else bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
-    }
-#endif
-    return true;
 }
 
 bool Engine::bell_on(int n) const {
@@ -7541,7 +7547,8 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
+    return (n == 1 || (n == 2 && windowed_ && paired_bells()) || (ecard_ && n >= 1 && n <= kCpuRows)) &&
+           n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
 #endif
 }
@@ -9554,19 +9561,19 @@ void Engine::run(const int32_t* tokens, int n) {
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
-    // (picks_like_alone() implies the window is not on the card: card_moe(n) has neither the doorbell nor
-    // card_routes() for it.  Not in halves, whose two halves would share h_ids_: they need reads_by_layer(), which
-    // no family with the doorbell has.)
+    // A paired doorbell handles both rows together. Otherwise the two halves
+    // cannot share h_ids_, so only a whole window can reuse the card picks.
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_;
-    const bool like_alone = n > 1 && windowed_ && !halves && picks_like_alone();
+    const bool paired = n == 2 && paired_bells() && bell_on(n);
+    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !paired;
+    const bool like_alone = n > 1 && windowed_ && !halves && !paired && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         prefetch_layer(il, m);
         const size_t head = (size_t) head_key(il, m) * recs + rec;
-        if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, m); });
+        if (replay && replay_head(il, m)) replayed(L.heads, head, [&] { layer_head(L, il, m); });
         else layer_head(L, il, m);
         card_picks = false;
         if (!L.moe || batched(L, m)) return;
@@ -9694,7 +9701,9 @@ void Engine::run(const int32_t* tokens, int n) {
         if (bell_defer_) {
             if (!moe_card(L, il, m, true, prev_il, prev_pass, can_defer_step(il))) return false;
         } else if (replay && L.card == 1) {
-            replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
+            // A live resize can switch between all GPU and CPU misses. Only the
+            // latter graph rings the host and reads the zero-filled slot table.
+            replayed(L.card_moe, 2 * rec + size_t(bell_), [&] { moe_card(L, il, m); });
         } else if (!moe_card(L, il, m)) {
             return false;
         }
@@ -9708,6 +9717,9 @@ void Engine::run(const int32_t* tokens, int n) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || L.card == 1);
     }
+    // Some architectures can move their host work ahead of a short pass.
+    // They must also check that every routed layer can use the card path.
+    if (!whole && card && replay && !block_pass_) whole = prepare_dynamic_pass(n);
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
     if (whole) {
@@ -10266,7 +10278,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 on_card = card && moe_card(L, il, R, true, step_prev_il, step_prev_pass, can_defer_step(il));
                 rows_of_ = nullptr;
             } else if (card && L.card == 1 && replay) {
-                replayed(L.card_moe, rec, [&] { moe_card(L, il, R); });
+                replayed(L.card_moe, 2 * rec + size_t(bell_), [&] { moe_card(L, il, R); });
             } else {
                 on_card = card && moe_card(L, il, R);
             }
@@ -11275,18 +11287,26 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     picks_ = picks;
     float* h = draft_ ? draft_output() : xn_;
-    output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
-    finish_logits(wlogits_, t);
-    if (picks) {
-        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
-        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-    } else {
-        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-    }
+    const auto tail = [&] {
+        output_rows(0, t, h);
+        lin(output_, h, wlogits_, t);
+        finish_logits(wlogits_, t);
+        if (picks) {
+            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+            ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+               "logits");
+        } else {
+            ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)), "logits");
+        }
+    };
+    if (picks && draft_card_picks() && opt_.graphs && !opt_.dump && !prompt_scratch_) {
+        // Positive lengths are trunk passes. {0, nonnegative} is the draft.
+        void*& graph = passes_[{0, -t}];
+        if (!graph) graph = record(tail);
+        if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "verification logits graph");
+    } else tail();
+    if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     wait_decode("window", draft_);
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
@@ -11314,6 +11334,39 @@ void Engine::took_way(int t, double ms) {
     w.ms = w.n < kWayFirst ? (w.ms * w.n + ms) / (w.n + 1) : w.ms + (behind ? kWayBehind : kWayWeight) * (ms - w.ms);
     ++w.n;
     if (behind && w.ms < other.ms) way_calls_[t] = way_backoff_[t] = 0;   // the other way is behind now
+}
+
+int Engine::keep_predict(int n, int32_t anchor, float* prob) {
+    // Only a fully accepted pair with its first KV already present can skip
+    // keep()'s rollback and catch-up. Never grow or move caches mid-window.
+    if (draft_card_picks() && !split_ && !next_ && n == 2 && win_ == n && ahead_pos_ == pos_ &&
+        ahead_tok_ == win_tok_[0] && anchor >= 0 && anchor < n_vocab_ && pos_ + 3 <= opt_.max_context &&
+        (kv_.empty() || pos_ + 3 <= kv_rows_)) {
+        const int32_t tokens[] = {win_tok_[1], anchor};
+        ++pos_; // first outstanding draft cell
+        bool joined;
+        try {
+            joined = joined_draft(tokens);
+        } catch (...) {
+            --pos_;
+            throw;
+        }
+        if (joined) {
+            likeliest(logits_, draft_rows(), h_guess_, st_);
+            wait_decode("joined draft", true);
+            ++pos_;
+            kv_reach_ = std::max(kv_reach_, pos_ + 1);
+            ahead_pos_ = pos_;
+            ahead_tok_ = anchor;
+            stats_.tokens += n;
+            win_ = 0;
+            *prob = h_guess_->prob;
+            return h_guess_->token;
+        }
+        --pos_;
+    }
+    keep(n);
+    return -1;
 }
 
 void Engine::keep(int n) {
@@ -11429,6 +11482,21 @@ void Engine::draft_step(int32_t token, int i) {
     head.n_out = draft_rows();
     lin(head, own, logits_, 1);
     finish_logits(logits_, 1);
+}
+
+// A draft is always one row. Zero cannot be a run() pass length. Sharing
+// passes_ also lets graph_room() reclaim this recording under VRAM pressure.
+void Engine::replay_resident_draft(const std::function<void()>& work, int rows) {
+    h_at_[0] = pos_;
+    h_at_[1] = turn(pos_);
+    copy2(h_at_, at_, 2 * sizeof(long long) / sizeof(float), nullptr, nullptr, 0, st_);
+    void*& graph = passes_[{0, room_key(rows), rows}];
+    if (!graph) {
+        graph = record(work);
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 draft rows=%d graph=%d\n", rows, int(graph != nullptr));
+    }
+    if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "draft graph");
 }
 
 // The model's own guesses at what follows `token`, a block at once (block_mask()): the token at pos() and masks
