@@ -5,6 +5,8 @@
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
 
+**Apple Silicon** · [Run Qwen4-35B-A3B with Metal and MTP](#qwen4-on-metal-with-mtp)
+
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens per second while writing an answer: Qwen3.6-35B-A3B writes 106 on a laptop with an 8 GB card and 374 on an RTX 4090 D"></p>
@@ -61,6 +63,55 @@ The server can change between installed models while it runs ([how](docs/BACKEND
 PolyStrata was created by [VecSzn](https://github.com/VecSzn).
 PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
 Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
+
+## Qwen4 on Metal with MTP
+
+This fork runs Qwen4-35B-A3B on Apple Silicon with the `strata-poly` engine.
+Download one GGUF from the [AtomicChat Qwen4 collection](https://huggingface.co/collections/AtomicChat/qwen-4-35b-a3b)
+and put it in `~/Models`. The tested files are IQ2_XS, IQ3_S and Q4_K_M-Compact.
+Each includes the MTP layer that proposes one token for the main model to verify.
+
+### Build on the Mac
+
+Install the Xcode command line tools and CMake 3.24 or later. Extract
+[Apple's metal-cpp headers](https://developer.apple.com/metal/cpp/) to
+`~/metal-cpp` so that `~/metal-cpp/Metal/Metal.hpp` exists. From the repository root, run
+
+```sh
+cmake -S engine/metal -B build/qwen4-metal \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_METAL_POLY=ON \
+  -DMETAL_CPP_DIR="$HOME/metal-cpp"
+cmake --build build/qwen4-metal --target strata-poly -j 6
+```
+
+Keep the checkout in place. The binary reads Metal shader sources at runtime.
+
+### Start the engine
+
+Choose the filename you downloaded. Only one model runs per command.
+
+```sh
+GGUF="$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf"
+# GGUF="$HOME/Models/Qwen4-35B-A3B-AD-IQ3_S.gguf"
+# GGUF="$HOME/Models/Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+
+./build/qwen4-metal/strata-poly \
+  --model "$GGUF" --serve \
+  --qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0 \
+  --max-context 32768 --prompt-batch 64 --kv fp16 --ple-io mmap
+```
+
+`--qwen4-metal-fast` enables incremental expert buffers and spin polling.
+Polling uses extra CPU time. Poly keeps its balanced memory policy and can
+evict and restore experts as memory pressure changes. The flag ignores
+`STRATA_FREEZE_EXPERTS` and `STRATA_GPU_EXPERTS` for this run. No exports are needed.
+
+Wait for `READY`. This command starts the native stdin/stdout engine. It accepts
+token IDs and does not open an HTTP port. For a quick check, enter
+`GEN 8 temperature=0 42,43` and look for token lines followed by `DONE`.
+Enter `QUIT` to exit. See the [Qwen4 engine notes](docs/QWEN4_POLY.md)
+for memory behavior and measurements.
 
 ## How fast is it?
 
