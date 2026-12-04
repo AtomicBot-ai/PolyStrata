@@ -8,7 +8,7 @@ expert profile and launch configuration.
 Use Apple Silicon with Metal or one NVIDIA GPU with CUDA. From the checkout, run
 
 ```sh
-python3 terminal/setup.py --family qwen4-poly --model AD-Q4_K_M-Compact --context 9216 --mtp off
+python3 terminal/setup.py --family qwen4-poly --model AD-Q4_K_M-Compact --context 9216
 ```
 
 On Windows use `python` in place of `python3`. Add `--gguf-dir DIR` to reuse downloaded files.
@@ -20,34 +20,40 @@ The local server accepts OpenAI chat requests at `/v1/chat/completions` and Anth
 `/v1/messages`. It serves one request at a time. Image input, external draft models, HIP and
 multiple GPUs are outside this port.
 
-## Automatic Windows CUDA settings for IQ2
+<a id="automatic-windows-cuda-settings-for-iq2"></a>
 
-Tested on Windows with Qwen4-35B-A3B AD-IQ2_XS, an RTX 4070 Laptop with 8 GiB
-of VRAM and Windows booted with 16 GiB of RAM. For the native worker use
+## Automatic CUDA settings
+
+For any supported Qwen4-35B-A3B GGUF on one CUDA device, start the native worker with
 
 ```powershell
 .\strata-poly.exe --serve --model $model --max-context 33792
 ```
 
-On an 8 GiB Ada GPU the single-model Windows CLI detects IQ2_XS expert
-weights and the embedded draft. It enables MTP, parallel mapped PLE reads,
-the two CUDA kernel defaults below and, when RAM is bounded, replay and
-ranked trimming. Auto keeps the normal Windows VRAM reserve and can spend
-up to a sixth of the remaining hybrid budget on prompt buffers. Explicit
-kernel settings win. Use `--no-draft` or `--window 1` for ordinary decode.
+The single-model CUDA worker chooses placement without a VRAM size or
+quantization filter. It prefers keeping all experts on the GPU. For a hybrid
+layout it can spend up to a sixth of the remaining budget on prompt buffers
+after reserving space for KV growth, staging and the VRAM reserve. Mapped
+PLE reads can run in parallel. Kernel defaults still depend on GPU support.
+
+With an embedded draft block the worker can enable MTP and replay with a
+bounded expert pool. Ranked trimming is Windows-only. Use `--no-draft` or
+`--window 1` for ordinary decode while keeping automatic placement.
 Set `STRATA_POLY_QWEN4_AUTO=0` to return to manual selection. Fixed expert
 counts, frozen placement, locked experts and deferred routing are excluded.
 
-The executable includes counts from the four synthetic requests in
+The initial ranking uses IQ2 counts across quantizations of this architecture.
+It affects where experts start. Routing still selects experts for each token.
+The counts come from the four synthetic requests in
 `tools/bench/qwen4_seed_profile.py`. With no profile path it learns in
 memory for this run. With `--expert-profile FILE` it prefers an existing
 file and saves updates, starting from the built-in counts if FILE is new.
 To regenerate the include, run the seed helper, then
 `python tools/bench/qwen4_embed_profile.py counts.txt engine/src/poly/qwen4_iq2.inc`.
 
-Fresh Windows setup for AD-IQ2_XS lets the worker choose MTP. Existing
+Fresh CUDA setup lets the worker choose MTP. Existing
 configs with drafting disabled stay disabled. Run setup with `--mtp on`
-to change that choice. Other configurations retain their previous defaults.
+to change that choice. Metal defaults are unchanged.
 
 The individual switches also work for manual testing. Set one to 0 to disable it.
 
@@ -113,9 +119,69 @@ the 16 GiB Legion. This enables ranked trimming in its bounded process.
 Check stderr for `trim mapped experts` and actual pressure events. Choose
 the floor for the machine. A machine with ample free RAM may never trim.
 
-### Legion measurements
+### CUDA auto measurements
 
-With just the native command above, one run on the Legion below selected
+[Per-request results](qwen4-cuda-auto.csv) compare the previous worker
+(`cea172d10` engine code with explicit `--qwen4-mtp`) with `3ecf0da55`
+using the native command above. Both ran on Windows. Legion used an RTX 4070
+Laptop (8 GiB VRAM, 15.73 GiB visible system RAM). MSI used an RTX 5090
+Laptop (24 GiB VRAM, 31.42 GiB visible system RAM). Linux was not measured.
+
+Each process read 2,048 tokens and then 32,768 tokens of repeated text.
+Each request generated 128 greedy tokens without prefix reuse. Decode measures
+127 intervals after the first token. TTFT starts when sending token IDs to a
+ready worker. It excludes loading and tokenization. The CSV includes input
+hashes and whether the two runs returned identical token IDs. Placement,
+available memory, file cache state and MTP acceptance can vary. Each row is
+one observation. Legion IQ2 already used the same policy before this change.
+
+Each pair shows previous → automatic. Rates are tokens/s and TTFT is in seconds.
+
+| Machine | File | Input | Prefill | Decode | TTFT |
+|---|---|---:|---:|---:|---:|
+| Legion | IQ2_XS | 2K | 751 → 807 | 59.1 → 62.8 | 2.73 → 2.54 |
+| Legion | IQ2_XS | 32K | 1026 → 1029 | 52.2 → 58.5 | 31.96 → 31.85 |
+| Legion | IQ3_S | 2K | 470 → 633 | 25.0 → 39.7 | 4.42 → 3.24 |
+| Legion | IQ3_S | 32K | 1004 → 1179 | 25.9 → 37.6 | 32.78 → 27.80 |
+| Legion | Q4_K_M-Compact | 2K | 398 → 475 | 21.5 → 31.4 | 5.25 → 4.32 |
+| Legion | Q4_K_M-Compact | 32K | 963 → 1124 | 21.4 → 27.1 | 34.21 → 29.16 |
+| MSI | IQ2_XS | 2K | 185 → 1195 | 81.3 → 158.6 | 11.05 → 1.72 |
+| MSI | IQ2_XS | 32K | 2751 → 2843 | 102.1 → 154.6 | 11.91 → 11.53 |
+| MSI | IQ3_S | 2K | 998 → 1499 | 107.4 → 151.6 | 2.05 → 1.37 |
+| MSI | IQ3_S | 32K | 3378 → 3529 | 114.6 → 156.5 | 9.71 → 9.29 |
+| MSI | Q4_K_M-Compact | 2K | 894 → 1259 | 76.5 → 142.8 | 2.30 → 1.64 |
+| MSI | Q4_K_M-Compact | 32K | 2954 → 3118 | 84.3 → 121.5 | 11.14 → 10.54 |
+
+For Legion Compact we used a fresh baseline after an unusual device-wide
+VRAM spike during the first attempt. In a separate live IQ3 check, increasing
+and then lowering the VRAM reserve changed GPU slots from 2,053 to 1,355
+to 2,238 on Legion and from 10,496 to 3,345 to 10,496 on MSI. Each step
+generated 32 tokens with MTP in the same process.
+
+The working set and available physical RAM were sampled every 100 ms during
+each request. GPU usage is device-wide, sampled every 500 ms, cumulative
+through that request. Short peaks can be missed. The engine also checks
+commit headroom. A blank pool size means no bounded pool was reported.
+
+On Legion the new Compact run used more RAM. At 32K its sampled peak working
+set rose from 5.14 to 7.20 GiB and minimum available physical RAM fell from
+5.94 to 3.79 GiB. The worker released buffers under pressure. Separate IQ3
+checks honored a 1,024 MiB expert budget with drafting disabled and with
+automatic selection disabled. Five of twelve before/after pairs had identical
+output IDs. These timings do not establish equivalent output quality.
+
+On MSI, IQ2 and IQ3 held all 10,496 experts on the GPU. Compact used hybrid
+placement. First requests varied considerably. In a separate warm IQ2 check
+at 2K the previous and new workers reached 180.5 and 169.3 tokens/s with
+TTFT of 607 and 590 ms. Do not infer a sustained speedup from the first run.
+To isolate mapped PLE reads on the new worker, we ran serial, parallel,
+parallel and serial in separate processes. After one warm-up per process,
+six requests per setting gave medians of 178.5 and 179.4 tokens/s and
+560 and 555 ms respectively. No prompt prefix was reused.
+
+### Earlier Legion IQ2 measurements
+
+With just the native command above, one earlier run on the Legion below selected
 4649 MiB for experts. It reached 61.57 / 59.10 tokens/s at 2K / 32K,
 with TTFT of 2.425 / 31.803 s. The largest sampled decode working sets
 were 5.47 / 5.75 GiB. No external profile or environment settings were
@@ -176,7 +242,8 @@ a different budget, so use the fixed-budget pair above to compare policies.
 * The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF
   size by 4 GiB. It falls back to mmap. Check the startup line for the actual choice. Poly budgets
   its expert cache after this decision.
-* MTP defaults to off. With `--mtp on`, the embedded layer proposes one token from the full
+* CUDA can select MTP automatically as described above. Metal keeps it off by default.
+  With MTP enabled, the embedded layer proposes one token from the full
   vocabulary. The trunk verifies it. Rejected rows are discarded. No extra download is needed.
   Direct binary users select `--qwen4-mtp --window 2 --lookup 0` or `--no-draft --window 1 --lookup 0`.
 
@@ -334,10 +401,10 @@ and Q5_K layouts use graph replay, attention replay, fused projections and
 grouped verification by default. Q8 stays packed. Q5_K expands to BF16 and
 Poly charges the extra memory before sizing the expert cache. Set
 `STRATA_POLY_QWEN4_CUDA_MIX=1` to keep Q5_K packed on smaller cards.
-MTP itself still requires `--qwen4-mtp --window 2 --lookup 0`.
+To request MTP explicitly, use `--qwen4-mtp --window 2 --lookup 0`.
 
 Set overrides before launch. The Qwen4 CUDA switches accept 0 to disable them.
-On sm_120 the single-model executable also defaults `STRATA_Q80_ROWS1=1`
+On sm_120 and in automatic mode on sm_89 the single-model executable defaults `STRATA_Q80_ROWS1=1`
 and `STRATA_EXP_MODE=8` for these layouts. Library callers control those
 two process-wide settings themselves.
 

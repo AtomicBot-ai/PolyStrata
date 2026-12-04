@@ -70,7 +70,7 @@ Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions
 
 For **Qwen4-35B-A3B**, choose the `qwen4-poly` engine and AtomicChat
 `AD-IQ2_XS`. Run this in PowerShell from a checkout containing the
-[automatic CUDA settings](docs/QWEN4_POLY.md#automatic-windows-cuda-settings-for-iq2).
+[automatic CUDA settings](docs/QWEN4_POLY.md#automatic-cuda-settings).
 Setup builds from source and downloads the 24.23 GB model. Allow extra
 disk space for the build. An SSD helps when weights have to come from disk.
 
@@ -78,23 +78,22 @@ disk space for the build. An SSD helps when weights have to come from disk.
 .\START-HERE.bat --setup --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
 ```
 
-On a fresh install with one **8 GB NVIDIA Ada GPU** (CUDA capability 8.9),
-the worker enables embedded MTP and starts with a built-in expert profile.
-It adjusts the expert cache to available memory. Leave the RAM budget on Auto.
-Setup may warn that keeping all weights cached would take more RAM. The
-worker can read weights from the model file as needed.
+Fresh single-GPU CUDA installs use automatic placement across Qwen4-35B-A3B
+quantizations. Leave the RAM budget on Auto. The worker sizes the expert cache
+to available memory and can read weights from disk. A larger file can still
+be slow when RAM is tight. Start with IQ2 on a 16 GB PC.
 
-Look for `automatic IQ2 placement and MTP` in the worker log. If an older
-configuration disabled drafting, add `--mtp on` to the setup command.
-An existing expert profile takes precedence. Other GPUs and quantizations
-have different defaults.
+Look for `automatic embedded MTP` when the worker detects the draft block.
+An existing expert profile takes precedence over the built-in starting profile.
+If an older configuration disabled drafting, add `--mtp on` to setup.
 
 On a Legion with an RTX 4070 Laptop, i7-14700HX and Windows limited to
 16 GB RAM, the native worker generated **61.6 tokens/s after 2K input tokens**
 and **59.1 tokens/s after 32K**. Time to first token was **2.43 s** and
 **31.80 s**, excluding model loading. These are single runs of 128 output
 tokens. Available memory, CPU, storage and the prompt affect speed.
-See [measurements and native worker instructions](docs/QWEN4_POLY.md).
+See the [IQ2, IQ3 and Compact comparison on 8 and 24 GB GPUs](docs/QWEN4_POLY.md#cuda-auto-measurements)
+and [native worker instructions](docs/QWEN4_POLY.md#automatic-cuda-settings).
 
 ## Qwen4 on Metal with MTP
 
