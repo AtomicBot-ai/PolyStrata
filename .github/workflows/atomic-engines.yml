@@ -79,7 +79,7 @@ jobs:
 
   metal:
     needs: source
-    runs-on: macos-26
+    runs-on: ${{ github.ref_type == 'tag' && vars.ATOMIC_MACOS_RELEASE_RUNNER || 'macos-26' }}
     env:
       STRATA_PACKAGE_POLY: '1'
       MACOSX_DEPLOYMENT_TARGET: '15.0'
@@ -198,7 +198,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-26, target: macos-arm64-metal }
+          - os: ${{ vars.ATOMIC_MACOS_RELEASE_RUNNER || 'macos-26' }}
+            target: macos-arm64-metal
           - { os: windows-2022, target: windows-x86_64-cuda12 }
           - { os: windows-2022, target: windows-x86_64-cuda13 }
     runs-on: ${{ matrix.os }}
