@@ -5,9 +5,9 @@ namespace strata::poly {
 class Qwen4 final : public Qwen35 {
   public:
     ~Qwen4() override;
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    static bool small_cuda_defaults(const Shards&, Options&);
-    static void seed_iq2(std::vector<int64_t>& counts);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    static bool cuda_defaults(const Shards&, Options&);
+    static void seed_profile(std::vector<int64_t>& counts, size_t layers);
 #endif
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t, int64_t, uint8_t*) override;

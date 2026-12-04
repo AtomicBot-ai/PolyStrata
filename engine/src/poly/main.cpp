@@ -2327,7 +2327,7 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
-                 "  --qwen4-mtp           use the embedded Qwen4 draft block (automatic on Windows 8 GiB Ada IQ2)\n"
+                 "  --qwen4-mtp           use the embedded Qwen4 draft block (automatic for compatible single-model CUDA runs)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"

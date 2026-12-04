@@ -1386,6 +1386,15 @@ FAMILIES["qwen4-poly"] = {
 }
 
 
+def qwen4_poly_draft(allowed, requested, cuda):
+    # A saved or explicit opt-out wins. Only CUDA can select embedded MTP at load time.
+    if not allowed:
+        return False
+    if cuda and requested is None:
+        return None
+    return requested == "on"
+
+
 def qwen4_poly_args(mtp, ple_io):
     if mtp is None:  # Let the native worker inspect the CUDA device and the actual GGUF.
         return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io]
@@ -11112,10 +11121,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
 
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
     if family == "qwen4-poly":
-        if draft_choice and a.mtp is None and sys.platform == "win32" and model == "AD-IQ2_XS":
-            draft_choice = None
-        else:
-            draft_choice = draft_choice and a.mtp == "on"
+        draft_choice = qwen4_poly_draft(draft_choice, a.mtp, sys.platform != "darwin" and not hip)
     eff_parallel = (a.parallel if a.parallel >= 2 else 1) if a.parallel is not None else (
         1 if fam.get("one_request") is True else poly_saved_parallel([cfg_path, earlier]))
     # Inkling 2's DSpark drafter runs on one NVIDIA card or a Mac, one sequence at a time: skip it automatically on AMD
