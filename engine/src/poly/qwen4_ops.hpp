@@ -107,6 +107,9 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         groups /= a.n;
         name = a.n == 2 ? "q4_up_pair" : "q4_hc_up";
         break;
+    case Q4Op::ScorePools:
+        // Eight pools per group. Share each summary across four prompt rows.
+        return q4_dispatch(stream, ((a.stride + 7) / 8) * ((a.n + 3) / 4), a, "q4_score_tile", 256);
     case Q4Op::CompactPools:
         name = "q4_select";
         break;

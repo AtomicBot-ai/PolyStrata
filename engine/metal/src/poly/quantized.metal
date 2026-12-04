@@ -517,6 +517,48 @@ struct QwenIQ {
     uint offset;
     float limit;
 };
+// Like Strata's MoE gate/up pass, share the input and prepare the down
+// product in place. Keep poly_mul's Q8_1 inputs, dot order and rounding.
+// Each group produces one 32-value block from the current expert slots.
+template <class Block, class Dot>
+kernel void q4_iq_gu(constant QwenIQ& a [[buffer(0)]], uint b [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = b / 16, col = b % 16 * 32 + sg * 4;
+    device const Block* w = (device const Block*)a.slots[a.ids[row]] + col * 8;
+    device const uchar* x = (device const uchar*)a.x + (row / 8) * 64 * 36;
+    float g[4] = {}, u[4] = {};
+    for (uint j = lane; j < 128; j += 32) {
+        device const uchar* q = x + (j / 2) * 36;
+        float scale = float(*(device const half*)q);
+        device const char4* codes = (device const char4*)(q + 4 + (j % 2) * 16);
+        float v[16];
+        for (uint k = 0; k < 4; ++k) {
+            float4 f = scale * float4(codes[k]);
+            for (uint l = 0; l < 4; ++l) v[k * 4 + l] = f[l];
+        }
+        for (uint r = 0; r < 4; ++r) {
+            device const Block* gate = w + r * 8 + j / 16;
+            g[r] += Dot::run(gate, j % 16, v, 0);
+            u[r] += Dot::run(gate + 512 * 8, j % 16, v, 0);
+        }
+    }
+    threadgroup float y[32];
+    for (uint r = 0; r < 4; ++r) {
+        float gate = min(simd_sum(g[r]), a.limit);
+        float up = clamp(simd_sum(u[r]), -a.limit, a.limit);
+        if (!lane) y[sg * 4 + r] = gate / (1.f + exp(-gate)) * up;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    float v = y[lane], scale = simd_max(abs(v)) / 127.f, sum = v;
+    for (uint k = 16; k; k >>= 1) sum += simd_shuffle_xor(sum, k);
+    device char* dst = (device char*)a.y + b * 36;
+    dst[4 + lane] = char(scale ? round(v / scale) : 0);
+    if (!lane) *(device half2*)dst = half2(scale, sum);
+}
+template [[host_name("q4_gu_iq3")]] kernel decltype(q4_iq_gu<block_iq3_s, dot_iq3_s>) q4_iq_gu<block_iq3_s, dot_iq3_s>;
+template [[host_name("q4_gu_iq4")]] kernel decltype(q4_iq_gu<block_iq4_xs, dot_iq4_xs>) q4_iq_gu<block_iq4_xs, dot_iq4_xs>;
+
 // Apply the grid signs in four-byte groups and scale once per 16 values.
 inline float iq_grid(uint2 grid, uint signs, thread const float* x) {
     const uint4 mask = uint4(1, 2, 4, 8);

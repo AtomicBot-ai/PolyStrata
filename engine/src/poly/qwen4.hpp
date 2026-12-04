@@ -29,7 +29,8 @@ class Qwen4 final : public Qwen35 {
     bool metal_sum_in_tail(const Layer& l, int n) const override { return resident_step(l, n); }
     void moe_shared(const Layer&, int, int) override;
     void reset_call() override { prepared_ = false; } // Discard an unused lookup after an interrupted call.
-    void metal_prepare_token(int32_t) override;
+    float* metal_tail_ = nullptr;
+    void metal_prepare_tokens(const int32_t*, int) override;
     bool metal_decode_experts(const Layer&, int, int, const void* const*) override;
     bool metal_decode_product(const Dev&, const float*, float*, int) override;
 #else

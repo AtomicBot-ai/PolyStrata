@@ -2,6 +2,7 @@
 #include "../src/poly/quantized.hpp"
 #include "qwen4_ops.hpp"
 #include "ggml.h"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include <string_view>
 #include <numeric>
@@ -19,7 +20,8 @@ struct Matrix {
         std::mt19937 rng(rows + width);
         for (float& v : w)
             v = std::uniform_real_distribution<float>(-.04f, .04f)(rng);
-        if (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS) {
+        if (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) {
             // Every code is valid. Set finite block scales and use ggml as the reference decoder.
             for (auto& byte : data)
                 byte = static_cast<unsigned char>(rng());
@@ -143,6 +145,55 @@ int experts(g::Stream s, int wide) {
     return compare(h.read(hr.size()), hr, "gate/up") + compare(y.read(yr.size()), yr, "down");
 }
 
+int iq3_gate(g::Stream s, ggml_type type) {
+    using namespace strata::kernels;
+    Matrix gu(1024, 2048, type);
+    Buffer slot(gu.data.size()), table(sizeof(void*)), ids(16 * sizeof(int));
+    gu.upload(slot);
+    table.put(&slot.ptr, sizeof(void*));
+    ck(g::metal::register_indirect(table.ptr, &slot.ptr, 1));
+    ids.put(std::vector<int>(16).data(), 16 * sizeof(int));
+    const size_t bytes = native_q8_1_bytes(512, 16);
+    Buffer x(values(4096)), xq(native_q8_1_bytes(2048, 2)), g(16 * 1024 * 4), h(16 * 512 * 4),
+           ref(bytes), out(bytes);
+    native_quantize_q8_1(x.as(), xq.ptr, 2048, 2, s);
+    const MmvqIds args{static_cast<const void* const*>(table.ptr), ids.as<int>(), 0, xq.ptr,
+                       native_q8_1_bytes(2048), 8, g.as(), 1024};
+    native_mmvq_ids(int(type), args, 16, 2048, 1024, s);
+    swiglu_clamp_rows(g.as(), h.as(), 512, 16, .75f, s);
+    native_quantize_q8_1(h.as(), ref.ptr, 512 * 16, 1, s);
+    metal_detail::qwen_iq3_gate(s, table.ptr, ids.ptr, xq.ptr, out.ptr, 16, .75f, type == GGML_TYPE_IQ3_S);
+    ck(g::stream_synchronize(s));
+    if (out.read<unsigned char>(bytes) != ref.read<unsigned char>(bytes))
+        throw std::runtime_error("fused IQ gate changed Q8_1 bytes");
+    return 0;
+}
+
+int prompt_tiles(g::Stream s) {
+    // Partial row and pool tiles. Compare only complete causal groups.
+    constexpr int n = 11, pos = 2052, pools = (pos + n + 3) / 4;
+    Buffer q(values(n * 512)), keys(values((pos + n) * 256)), a(n * pools * 4), b(n * pools * 4);
+    Q4Args scores{{q.ptr, keys.ptr, a.ptr}, Q4Op::ScorePools, n, pos, pools};
+    q4_dispatch(s, n * pools, scores, "q4_op", 256);
+    scores.p[2] = b.ptr;
+    q4_run(s, n * pools, scores);
+    ck(g::stream_synchronize(s));
+    auto x = a.read(n * pools), y = b.read(n * pools);
+    for (int t = 0; t < n; ++t)
+        for (int j = 0; j < (pos + t) / 4; ++j)
+            if (x[t * pools + j] != y[t * pools + j])
+                throw std::runtime_error("tiled index score mismatch");
+
+    constexpr int h = 8192;
+    Buffer past(values(9 * h)), old(values(9 * h)), norm(values(n * h)), gated(values(n * h, .2f)),
+           w(values(4 * h)), ref(values(n * h)), out(values(n * h));
+    q4_run(s, 32, {{ref.ptr, norm.ptr, gated.ptr, w.ptr, old.ptr}, Q4Op::PleConv, n});
+    q4_dispatch(s, n * 32, Q4Args{{out.ptr, norm.ptr, gated.ptr, w.ptr, past.ptr}, Q4Op::PleConv, n},
+                "q4_ple_rows", 256);
+    ck(g::stream_synchronize(s));
+    return compare(out.read(n * h), ref.read(n * h), "parallel PLE");
+}
+
 int attention(g::Stream s) {
     // Ties across the cutoff, a partial group and a newly completed group.
     constexpr int pos = 8194, stride = pos + 2, pools = (stride + 3) / 4;
@@ -174,6 +225,14 @@ int attention(g::Stream s) {
     if (ids.read<int>(1024) != expected)
         throw std::runtime_error("pool order or tie mismatch");
     int bad = compare(out.read(8192), ref.read(8192), "sparse attention");
+    auto gates = values(32 * 512);
+    Buffer gate(gates);
+    q4_run(s, 32, {{part.ptr, out.ptr, gate.ptr}, Q4Op::MergeValues, 2, 0, 64});
+    ck(g::stream_synchronize(s));
+    auto gated = ref.read(8192);
+    for (int j = 0; j < 8192; ++j)
+        gated[j] /= 1.f + std::exp(-gates[j / 256 * 512 + j % 256]);
+    bad += compare(out.read(8192), gated, "gated sparse attention");
     // The first two positions have no complete pools and fewer scores than lanes.
     q4_run(s, 32, {{q.ptr, k.ptr, nullptr, logits.ptr}, Q4Op::ScoreKeys, 2, 0, 2});
     q4_run(s, 32, {{logits.ptr, v.ptr, ref.ptr}, Q4Op::SumValues, 2, 0, 2});
@@ -278,13 +337,15 @@ int main(int argc, char** argv) {
         bad += experts(s, 2) + experts(s, 3);
     if (which == "all" || which == "experts")
         bad += experts(s, 0) + experts(s, 1);
+    if (which == "all" || which == "iq3-gate")
+        bad += iq3_gate(s, GGML_TYPE_IQ3_S) + iq3_gate(s, GGML_TYPE_IQ4_XS);
     if (which == "all" || which == "attention")
-        bad += attention(s);
+        bad += attention(s) + prompt_tiles(s);
     if (which == "all" || which == "hc")
         bad += hc(s);
     if (which == "all" || which == "iq") bad += hc(s, true);
     if (which == "all" || which == "iq" || which == "q6") bad += dense_k(s);
-    if (which != "shared-q8-pair" && which != "route" && which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" &&
+    if (which != "iq3-gate" && which != "shared-q8-pair" && which != "route" && which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" &&
         which != "gdn" && which != "experts" && which != "attention" && which != "hc")
         throw std::runtime_error("unknown Qwen4 case");
     ck(g::stream_destroy(s));

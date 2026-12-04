@@ -2,6 +2,8 @@
 #include "strata/gpu/metal.hpp"
 #include <string>
 namespace strata::poly::metal_detail {
+void qwen_iq3_gate(void* stream, const void* slots, const void* ids, const void* xq, void* hidden_q8,
+                   unsigned rows, float limit, bool iq3);
 void qwen_iq(void* stream, const void* slots, const void* ids, const void* input, void* hidden, void* output,
              unsigned rows, unsigned offset, float limit, bool xs);
 struct QArgs {

@@ -144,6 +144,24 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
 bool mm_gemm(const void* a,const void* b,float* y,int m,int n,int k,bool f32,void* s) {
     return mm_gemm_ex(a,b,y,m,n,k,f32?GemmPrec::F32:GemmPrec::F16,s);
 }
+void qwen_iq3_gate(void* stream, const void* slots, const void* ids, const void* xq, void* hidden_q8,
+                   unsigned rows, float limit, bool iq3) {
+    static const auto source = quant_source();
+    struct Args {
+        const void* p[4];
+        unsigned offset;
+        float limit;
+    } a{{slots, ids, xq, hidden_q8}, 0, limit};
+    for (auto& p : a.p) {
+        void* mapped = nullptr;
+        auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(p));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        p = mapped;
+    }
+    dispatch("poly_quantized", source, iq3 ? "q4_gu_iq3" : "q4_gu_iq4", a, stream,
+             {rows * 16, 1, 1}, 256, {a.p, 4, true, a.p[0]});
+}
+
 void qwen_iq(void* stream, const void* slots, const void* ids, const void* input, void* hidden, void* output,
              unsigned rows, unsigned offset, float limit, bool xs) {
     static const auto source = quant_source();

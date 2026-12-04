@@ -86,6 +86,44 @@ effect of batch size or check eviction. In the earlier MSI Strata comparison
 with context limit 9216, the log reported an 8192-token auto chunk despite
 the argument `--prefill auto:256`.
 
+### Metal prompt and decode changes after 0ff479204
+
+Strata's Metal window prepares the token lookups before submitting the
+layers. Poly now does this for verification pairs and prompt batches too.
+The two previous IDs still come from the sequence. A small scratch array
+(8 bytes per batch row) lets the GPU update them at each rollback boundary
+without waiting for the host. Long convolution segments read their taps in
+parallel and publish the last nine rows before the next snapshot.
+
+The index scorer shares a summary across up to four queries. Sparse attention
+stages eight query heads per KV tile and applies the gate during the merge.
+This follows Strata's grouped attention while keeping Poly's FP16 KV layout,
+FP32 index reductions and tie order.
+
+For fully GPU-resident IQ3_S trunk layers, one dispatch reads the current
+expert slots, computes gate and up, applies clamped SwiGLU and writes the
+Q8_1 input for the down product. Partial placement uses the existing path.
+The targeted Metal checks compared both gate formats byte for byte and
+checked index scores, attention and convolution against separate operations.
+
+On the same M4 Max and IQ3_S setup as above, one request per length gave
+
+| Input | Prefill tok/s | TTFT s | Decode tok/s | MTP accepted |
+| --- | ---: | ---: | ---: | ---: |
+| 2048 | 1035 | 1.979 | 108.88 | 55/68 |
+| 32768 | 984 | 33.330 | 106.27 | 56/70 |
+
+Both 128-token outputs matched 0ff479204 exactly. Draft acceptance and
+machine conditions varied between runs. These observations do not isolate
+the contribution of any single kernel.
+
+In a separate short check (43 input tokens, context 9216, batch 64, one
+prior two-token request), decode reached 124.57 tok/s and TTFT was 222 ms.
+The earlier 116.66 tok/s below is a five-run median for a short prompt.
+With a 31000 MiB reserve the cache shrank from 10496 to 2018 slots and
+generation used CPU experts too. Restoring the reserve brought back all
+10496 slots and reproduced the original 16-token recovery sample.
+
 ### MSI CUDA measurements and defaults
 
 See [the MSI results](qwen4-msi.csv) for the RTX 5090 Laptop (24 GiB VRAM,

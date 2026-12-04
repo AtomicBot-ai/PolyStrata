@@ -808,7 +808,7 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
-    virtual void metal_prepare_token(int32_t) {}
+    virtual void metal_prepare_tokens(const int32_t*, int) {}
     virtual bool metal_submit_after_layer(int) const { return false; }
     virtual bool metal_sum_in_tail(const Layer&, int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }

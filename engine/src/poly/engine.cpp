@@ -9618,7 +9618,7 @@ void Engine::run(const int32_t* tokens, int n) {
         embed_rows(tokens, pos_, n, h_r_);
 #if defined(STRATA_GPU_METAL)
     // The previous evaluation is synchronized and no layer has been submitted.
-    if (n == 1 && opt_.metal_optimize && !draft_ && !snap_bits_) metal_prepare_token(tokens[0]);
+    if (opt_.metal_optimize) metal_prepare_tokens(tokens, n);
 #endif
     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");

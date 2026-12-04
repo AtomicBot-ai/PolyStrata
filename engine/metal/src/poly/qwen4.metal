@@ -242,6 +242,43 @@ ENTRY {
 }
 
 #ifdef __METAL_VERSION__
+// Like Strata's prompt convolution, each output reads its four taps
+// directly. The caller publishes the last nine rows after this dispatch.
+kernel void q4_ple_rows(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    uint t = i / 8192, j = i % 8192;
+    float sum = a.w[j * 4 + 3] * a.y[i];
+    for (uint k = 0; k < 3; ++k) {
+        uint r = t + 3 * k;
+        float x = r < 9 ? a.u[r * 8192 + j] : a.y[(r - 9) * 8192 + j];
+        sum += a.w[j * 4 + k] * x;
+    }
+    a.x[i] += a.z[i] + sum / (1.f + exp(-sum));
+}
+
+// Tile the index product like Strata's qsa_score_mm, directly on Poly's
+// interleaved summaries. Keep the four FP32 lane reductions and head order
+// of ScorePools: rounding a close score can change the selected KV rows.
+kernel void q4_score_tile(constant Q4Args& a [[buffer(0)]], uint b [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint tiles = (a.stride + 7) / 8, first = (b / tiles) * 4, pool = (b % tiles) * 8 + sg;
+    uint end = min(first + 4, uint(a.n));
+    if (pool >= (a.pos + end - 1) / 4) return;
+    device const float* summary = a.y + (4 * pool + 3) * 256 + 128;
+    float key[4];
+    for (uint j = 0; j < 4; ++j) key[j] = summary[lane + j * 32];
+    for (uint t = first; t < end; ++t) {
+        if (pool >= (a.pos + t) / 4) continue;
+        float score = 0;
+        for (uint h = 0; h < 4; ++h) {
+            float dot = 0;
+            for (uint j = 0; j < 4; ++j)
+                dot += a.x[t * 512 + h * 128 + lane + j * 32] * key[j];
+            score += max(simd_sum(dot), 0.f);
+        }
+        if (!lane) a.z[t * a.stride + pool] = score;
+    }
+}
+
 // Select 512 complete pools by four radix passes over nonnegative scores.
 // Prefix sums preserve chronological order, including ties at the cutoff.
 kernel void q4_select(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
@@ -370,6 +407,9 @@ kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_po
     device const half* key = (device const half*)a.y + (kv % 2) * 256;
     device const half* val = (device const half*)a.z + (kv % 2) * 256;
     threadgroup uint cell[36];
+    // Strata qsa_attn stages the eight query heads once per KV tile.
+    threadgroup float query[8][256];
+    for (uint h = 0; h < 8; ++h) query[h][i] = a.x[(kv * 8 + h) * 256 + i];
     threadgroup float score[8][36], peak[8], denom[8];
     if (i < n) cell[i] = i < 32 ? ids[i / 4] * 4 + i % 4 : pos / 4 * 4 + i - 32;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -378,7 +418,7 @@ kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_po
         for (uint k = lane; k < 256; k += 32) {
             float x = float(key[cell[j] * 512 + k]);
             for (uint h = 0; h < 8; ++h)
-                dot[h] += a.x[(kv * 8 + h) * 256 + k] * x;
+                dot[h] += query[h][k] * x;
         }
         for (uint h = 0; h < 8; ++h) {
             float d = simd_sum(dot[h]);
@@ -427,7 +467,11 @@ kernel void q4_merge(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_
         sum += weight[j] * p[j * 258 + i];
         denom += weight[j] * p[j * 258 + 257];
     }
-    a.y[b * 256 + i] = sum / denom;
+    // As in Strata qsa_merge, apply the output gate while the value is
+    // still in registers. The standalone attention check omits the gate.
+    float y = sum / denom;
+    if (a.z) y /= 1.f + exp(-a.z[b * 512 + i]);
+    a.y[b * 256 + i] = y;
 }
 
 // Strata's Q8_0 unit (quant.metal), applied directly to Poly's float rows.
