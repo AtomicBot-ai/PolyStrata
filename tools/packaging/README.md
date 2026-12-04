@@ -119,3 +119,8 @@ From the repository root, `make build` queues all five unsigned archives from re
 recent runs with their links. Both commands use your authenticated GitHub CLI. To publish signed archives, an administrator
 runs `make release REV=1` (or the next unused revision). This reads the engine version at the current remote main commit and
 creates its release tag. Reusing an existing revision fails without moving the tag.
+
+Atomic CI caches C and C++ compilation and, on NVIDIA targets, CUDA compilation for the engines and picture reader.
+Each platform, architecture and compiler toolchain has its own GitHub Actions cache. A new source commit can reuse
+unchanged objects from earlier builds. The **Set up compiler cache** post-step reports hits and misses per build.
+Linking, packaging, signing and archive verification still run on the resulting binaries.
