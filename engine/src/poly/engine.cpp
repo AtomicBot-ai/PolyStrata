@@ -2720,6 +2720,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (!o.attn_requant.empty() && o.attn_requant != "q4_0" && o.attn_requant != "q5_0" &&
         o.attn_requant != "iq4_nl" && o.attn_requant != "q5_k" && o.attn_requant != "q6_k")
         throw std::runtime_error("--attn-requant takes q4_0, q5_0, q5_k, q6_k or iq4_nl");
+#if defined(STRATA_GPU_METAL)
+    if (o.qwen4_metal_fast) {
+        if (name != "qwen4exp")
+            throw std::runtime_error("--qwen4-metal-fast requires a Qwen4 model");
+        if (!o.metal_balanced || !o.metal_optimize || o.freeze_experts)
+            throw std::runtime_error("--qwen4-metal-fast requires balanced memory, Metal optimizations and live resizing");
+    }
+#endif
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
 #ifdef STRATA_POLY_QWEN4
@@ -4324,13 +4332,20 @@ void Engine::load(const Options& o) {
     // What it costs: an expert the answer keeps using but that arrived after its first token is computed on the
     // CPU instead (the cache holds it, but the split is the first token's).  What it buys: greedy answers that
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
-    freeze_experts_ = freeze_experts_asked_ = opt_.freeze_experts || std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
+    // Apply the preset to this engine only. Other instances can still use the environment.
+#if defined(STRATA_GPU_METAL)
+    const bool use_expert_env = !opt_.qwen4_metal_fast;
+#else
+    constexpr bool use_expert_env = true;
+#endif
+    freeze_experts_ = freeze_experts_asked_ =
+        opt_.freeze_experts || (use_expert_env && std::getenv("STRATA_FREEZE_EXPERTS") != nullptr);
     // STRATA_GPU_EXPERTS=N, a test knob: the expert cache holds exactly the first N experts of the order it fills
     // in, frozen, with no uploads and no resize, for the whole run.  Two builds that leave different VRAM free (one
     // records more launches) cache different numbers of experts, and their sums differ wherever the split does; with
     // the same N (and the same --expert-profile, or none) they hold the same set, so that their logits can be
     // compared byte for byte.  An N the card cannot hold is an error, not a smaller set.
-    if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); v && *v) {
+    if (const char* v = std::getenv("STRATA_GPU_EXPERTS"); use_expert_env && v && *v) {
         char* end = nullptr;
         const long n = std::strtol(v, &end, 10);
         if (*end || n < 0 || n > (1L << 24))

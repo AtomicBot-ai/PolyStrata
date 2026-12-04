@@ -36,10 +36,12 @@ void Qwen4::load_geometry() {
     opt_.draft_vocab = 0;
 #if defined(STRATA_GPU_METAL)
     const char* pieces = std::getenv("STRATA_POLY_QWEN4_METAL_PIECES");
-    metal_piecewise_ = opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0;
+    metal_piecewise_ = opt_.qwen4_metal_fast || (opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0);
     opt_.graphs = opt_.graphs && opt_.metal_optimize;
     const char* poll = std::getenv("STRATA_POLY_QWEN4_SPIN");
-    metal_poll_decode_ = opt_.metal_optimize && poll && std::strcmp(poll, "1") == 0;
+    metal_poll_decode_ = opt_.qwen4_metal_fast || (opt_.metal_optimize && poll && std::strcmp(poll, "1") == 0);
+    if (opt_.qwen4_metal_fast)
+        std::fprintf(stderr, "strata-poly: Qwen4 Metal fast enabled (incremental buffers, spin polling, automatic experts)\n");
 #elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
 #else

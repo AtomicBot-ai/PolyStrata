@@ -64,6 +64,7 @@ struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
     bool metal_balanced = true;
+    bool qwen4_metal_fast = false;
 #endif
     std::string model;
     int max_context = 8192;

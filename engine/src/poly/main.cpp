@@ -2253,7 +2253,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 void usage() {
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "Metal defaults: optimized expert overlap and compact MMQ (disable: --no-metal-optimize), "
-                         "--metal-memory legacy|balanced (default balanced)\n");
+                         "--metal-memory legacy|balanced (default balanced)\n"
+                         "  --qwen4-metal-fast     incremental expert buffers, spin polling and automatic placement\n"
+                         "                         (ignores STRATA_FREEZE_EXPERTS and STRATA_GPU_EXPERTS)\n");
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
@@ -2484,6 +2486,7 @@ int main(int argc, char** argv) {
         if (a == "--model") o.model = val();
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
+        else if (a == "--qwen4-metal-fast") o.qwen4_metal_fast = true;
         else if (a == "--metal-optimize") o.metal_optimize = true;
         else if (a == "--no-metal-optimize") o.metal_optimize = false;
         else if (a == "--metal-memory") {

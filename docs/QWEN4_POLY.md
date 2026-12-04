@@ -202,14 +202,19 @@ prompt chunks. For the live resize check, append `--mtp` to `qwen4_resize.py`'s 
 For Qwen4 in balanced mode, run the rebuilt Poly binary with
 
 ```sh
-unset STRATA_FREEZE_EXPERTS STRATA_GPU_EXPERTS
-export STRATA_POLY_QWEN4_METAL_PIECES=1
-export STRATA_POLY_QWEN4_SPIN=1
-"$POLY" --model "$GGUF" --serve --qwen4-mtp --window 2 --ple-io mmap --prompt-batch 64
+"$POLY" --model "$GGUF" --serve --qwen4-metal-fast --qwen4-mtp --window 2 --ple-io mmap --prompt-batch 64
 ```
 
-Spin polling is optional and uses CPU time. Unset the pieces variable to restore the
-original cache and IQ paths. Keep both expert overrides unset for live resizing.
+`--qwen4-metal-fast` enables incremental buffers and spin polling for this
+engine. It ignores `STRATA_FREEZE_EXPERTS` and `STRATA_GPU_EXPERTS` so Poly
+can resize the cache. It requires the default balanced memory policy and
+Metal optimizations. MTP, KV format and prompt batch size remain separate.
+
+Polling uses CPU time. To choose the two options independently, omit the
+flag and set `STRATA_POLY_QWEN4_METAL_PIECES=1` for incremental buffers or
+`STRATA_POLY_QWEN4_SPIN=1` for polling. Without the flag, leave both expert
+overrides unset for live resizing. For older benchmark scripts that launch
+the binary without the flag, set both options in their environment.
 
 Poly keeps experts in separate buffers of roughly 256 MiB. On shrink it moves still
 wanted slots out of retiring buffers and releases those buffers. Growth reads missing
@@ -280,10 +285,10 @@ tokens and reproduced the original 16-token continuation.
 
 ### Single-token IQ2_XS decode on Metal
 
-Use the same two environment switches above, with the IQ2_XS GGUF and
+For the IQ2_XS GGUF, run
 
 ```sh
-"$POLY" --model "$GGUF" --serve --no-draft --window 1 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216
+"$POLY" --model "$GGUF" --serve --qwen4-metal-fast --no-draft --window 1 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216
 ```
 
 The single-row Q6_K kernel reads adjacent packed bytes together. Sixteen lanes
@@ -320,11 +325,10 @@ build before the final router bounds guard and launch-size cleanup.
 
 ### Paired IQ2_XS verification on Metal
 
-Use the pieces and polling switches above with the IQ2_XS file. Leave expert
-placement automatic. For one proposal per check, run
+For one proposal per check with the IQ2_XS file, run
 
 ```sh
-"$POLY" --model "$GGUF" --serve --qwen4-mtp --window 2 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216 --prompt-batch 64
+"$POLY" --model "$GGUF" --serve --qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216 --prompt-batch 64
 ```
 
 Strata's Metal window reuses weights across verification rows. Poly now shares
