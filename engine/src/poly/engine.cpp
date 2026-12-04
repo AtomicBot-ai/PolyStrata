@@ -1780,6 +1780,155 @@ void Engine::metal_invalidate_graphs() {
     }
 }
 
+// Swaps change slot ownership. Reconstruct it from the live table after
+// settling uploads and retiring recordings, never from the previous fill order.
+// Keep wanted slots in place. Move survivors out of retiring pieces into
+// holes of the same stride before releasing those buffers. Only missing
+// weights (including a partial end piece) go through the ordinary GGUF loader.
+std::unordered_map<size_t, std::vector<uint8_t*>> Engine::metal_place_slots(
+    const std::vector<std::pair<size_t, uint8_t**>>& wanted) {
+    std::unordered_map<size_t, size_t> need;
+    std::unordered_map<uint8_t*, uint8_t**> owner;
+    for (auto [stride, slot] : wanted) {
+        ++need[stride];
+        if (*slot) owner[*slot] = slot;
+    }
+    for (Layer& l : layers_) std::fill(l.slot.begin(), l.slot.end(), nullptr);
+
+    std::unordered_map<size_t, std::vector<uint8_t*>> holes;
+    std::vector<MetalPiece> retire;
+    for (auto piece : metal_pieces_) {
+        auto& count = need[piece.stride];
+        if (piece.count > count) {
+            retire.push_back(piece);
+            continue;
+        }
+        count -= piece.count;
+        for (size_t j = 0; j < piece.count; ++j) {
+            auto* p = piece.base + j * piece.stride;
+            auto it = owner.find(p);
+            if (it != owner.end()) *it->second = p;
+            else holes[piece.stride].push_back(p);
+        }
+    }
+    size_t moved = 0;
+    // Keep the ownership list accurate even if an allocation or copy fails.
+    for (auto piece : retire) {
+        auto& free = holes[piece.stride];
+        for (size_t j = 0; j < piece.count && !free.empty(); ++j) {
+            auto* src = piece.base + j * piece.stride;
+            auto it = owner.find(src);
+            if (it == owner.end()) continue;
+            auto* dst = free.back();
+            free.pop_back();
+            // Both shared buffers are idle after metal_sync_memory().
+            auto* from = gpu::host_view(src);
+            auto* to = gpu::host_view(dst);
+            if (from && to) std::memcpy(to, from, piece.stride);
+            else ck(cudaMemcpy(dst, src, piece.stride, cudaMemcpyDeviceToDevice), "moving a Metal expert");
+            *it->second = dst;
+            ++moved;
+        }
+        ck(cudaFree(piece.base), "retiring a Metal expert buffer");
+        dev_allocs_.erase(std::find(dev_allocs_.begin(), dev_allocs_.end(), piece.base));
+        std::erase_if(metal_pieces_, [&](const MetalPiece& p) { return p.base == piece.base; });
+    }
+
+    for (auto& [stride, count] : need) {
+        const size_t per = std::max<size_t>(1, (size_t(256) << 20) / stride);
+        while (count) {
+            const size_t n = std::min(count, per);
+            void* raw = nullptr;
+            const auto rc = cudaMalloc(&raw, n * stride + 256);
+            if (rc == cudaErrorMemoryAllocation && expert_cap_ < 0) {
+                // The OS budget can change after the sample. Keep the pieces
+                // already acquired and let the normal hybrid path take misses.
+                cudaGetLastError();
+                std::fprintf(stderr, "strata-poly: Metal expert allocation limited by available memory\n");
+                break;
+            }
+            ck(rc, "allocating a Metal expert buffer");
+            dev_allocs_.push_back(raw);
+            auto* p = static_cast<uint8_t*>(raw);
+            metal_pieces_.push_back({p, stride, n});
+            if (auto* tail = gpu::host_view(p + n * stride)) std::memset(tail, 0, 256);
+            else zero_vram(p + n * stride, 256);
+            for (size_t j = 0; j < n; ++j) holes[stride].push_back(p + j * stride);
+            count -= n;
+        }
+    }
+    exp_ = metal_pieces_.empty() ? nullptr : metal_pieces_.front().base;
+    metal_cache_bytes_ = 0;
+    for (auto piece : metal_pieces_) metal_cache_bytes_ += piece.count * piece.stride + 256;
+    size_t missing = 0;
+    for (auto [stride, count] : need) missing += count;
+    size_t load = 0;
+    for (auto& [stride, slots] : holes) {
+        std::reverse(slots.begin(), slots.end());
+        load += slots.size();
+    }
+    if (gpu::metal::prof_level() > 0)
+        std::fprintf(stderr, "strata-poly: Metal experts kept=%zu moved=%zu load=%zu buffers=%zu\n",
+                     wanted.size() - missing - moved - load, moved, load, metal_pieces_.size());
+    return holes;
+}
+
+// Only newly assigned slots need file reads. Copy straight into idle shared
+// Metal buffers. Bound the source working set and release adjacent file pages
+// together. The CPU expert workers are idle at a resize, absent at initial load.
+void Engine::metal_load_slots(const std::vector<std::pair<int, int>>& selected) {
+    std::vector<std::pair<size_t, uint8_t**>> wanted;
+    for (auto [il, e] : selected) {
+        Layer& l = layers_[il];
+        wanted.emplace_back(l.slot_bytes, &l.slot[e]);
+    }
+    auto holes = metal_place_slots(wanted);
+    struct Copy { Layer* layer; int e; uint8_t* slot; uint8_t* dst; };
+    std::vector<Copy> batch;
+    const auto flush = [&] {
+        const int count = int(batch.size());
+        if (!count) return;
+        const int jobs = workers_ ? std::min(4, count) : 1;
+        const auto copy = [&](int job) {
+            for (int i = count * job / jobs; i < count * (job + 1) / jobs; ++i) {
+                const auto& b = batch[i];
+                const Layer& l = *b.layer;
+                const size_t e = b.e, used = l.gu2() + l.d_bytes;
+                std::memcpy(b.dst, l.exp_gate + e * l.gu_stride, l.gu_bytes);
+                std::memcpy(b.dst + l.gu_bytes, l.exp_up + e * l.u_stride, l.u_bytes);
+                std::memcpy(b.dst + l.gu2(), l.exp_down + e * l.d_bytes, l.d_bytes);
+                std::memset(b.dst + used, 0, l.slot_bytes - used);
+            }
+        };
+        if (jobs > 1) workers_->run(jobs, copy);
+        else copy(0);
+        for (int i = 0; i < count;) {
+            int end = i + 1;
+            while (end < count && batch[end].layer == batch[i].layer && batch[end].e == batch[end - 1].e + 1) ++end;
+            expert_bytes(*batch[i].layer, batch[i].e, batch[end - 1].e + 1, drop_file_pages);
+            i = end;
+        }
+        for (auto b : batch) b.layer->slot[b.e] = b.slot;
+        batch.clear();
+    };
+    for (auto [il, e] : selected) {
+        Layer& l = layers_[il];
+        if (!l.slot[e]) {
+            auto& vacant = holes[l.slot_bytes];
+            if (vacant.empty()) continue;
+            auto* slot = vacant.back();
+            vacant.pop_back();
+            auto* dst = static_cast<uint8_t*>(gpu::host_view(slot));
+            if (!dst) throw std::runtime_error("Metal expert buffer is not shared");
+            batch.push_back({&l, e, slot, dst});
+            if (batch.size() == 32) flush();
+        }
+        exp_at_ += l.slot_bytes;
+        ++cached_;
+    }
+    flush();
+}
+
 void Engine::metal_resize_cache(size_t limit) {
     if (freeze_experts_) throw std::runtime_error("balanced Metal cannot resize a frozen expert cache");
     const size_t previous_limit = metal_cache_limit_;
@@ -1815,12 +1964,23 @@ bool Engine::metal_mind_memory() {
     } else {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
+    // Use the existing growth margin as a dead band for host-only noise.
+    // Grow towards 4 GiB free, shrink immediately back to that target below
+    // 3.5 GiB. Never relax the GPU reserve or the peak check for KV growth.
+    if (metal_piecewise_ && target < held && free_b >= reserve && host &&
+        *host >= kMetalHostReserve - kMetalGrowthMargin) {
+        metal_growth_samples_ = 0;
+        return false;
+    }
     if (target < held) {
+        if (metal_piecewise_ && gpu::metal::prof_level() > 0)
+            std::fprintf(stderr, "strata-poly: Metal shrink host=%llu MiB GPU=%zu MiB cut=%zu MiB\n",
+                         (unsigned long long)(host.value_or(0) >> 20), free_b >> 20, (held - target) >> 20);
         metal_growth_samples_ = 0;
         metal_resize_cache(target);
         return metal_cache_bytes_ != held;
     }
-    // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
+    // A refill leaves its own cushion. Require a useful net increase before growing.
     if (all_cached() || target - held < kMetalGrowthMargin + kMetalRefillCushion ||
         (host && *host < kMetalHostReserve + kMetalGrowthMargin)) {
         metal_growth_samples_ = 0;
@@ -2738,6 +2898,11 @@ void Engine::fill_expert_cache() {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+#if defined(STRATA_GPU_METAL)
+    // The pieces are still allocated while we compute the new budget.
+    metal_trunk_cached_ = false;
+    if (metal_piecewise_) free_b += metal_cache_bytes_;
+#endif
     const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
     ram_tight_ = ram > 0 && files + (5ULL << 30) > ram;
     // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
@@ -2769,7 +2934,12 @@ void Engine::fill_expert_cache() {
     // STRATA_GPU_EXPERTS=0 caches nothing: its line (FNV's starting value, no pairs) is printed here, before the
     // returns below for a cache of no bytes, so that every N prints one
     if (expert_cap_ == 0) std::fprintf(stderr, "strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
-    if (!claim_later && free_b <= reserve) return short_of(0, 0);
+    if (!claim_later && free_b <= reserve) {
+#if defined(STRATA_GPU_METAL)
+        if (metal_piecewise_) metal_place_slots({});
+#endif
+        return short_of(0, 0);
+    }
 
     struct Cand {
         int il, e;
@@ -2850,16 +3020,46 @@ void Engine::fill_expert_cache() {
     size_t arena = std::min({all, free_b - reserve, arena_.base ? arena_.reserved - 256 : most});
 #if defined(STRATA_GPU_METAL)
     size_t metal_cap = 0, metal_stage_need = 0;
-    if (opt_.metal_balanced) {
+    auto drop_expert_pages = [&]() {
+        // Incremental loads release mapped pages batch by batch.
+        if (metal_piecewise_ && !metal_pieces_.empty()) return;
         for (const Layer& L : layers_) {
             if (!L.moe) continue;
             drop_file_pages(L.exp_gate, (size_t) n_expert_ * L.gu_stride);
             if (L.gu_stride == L.gu_bytes) drop_file_pages(L.exp_up, (size_t) n_expert_ * L.u_stride);
             drop_file_pages(L.exp_down, (size_t) n_expert_ * L.d_bytes);
         }
+    };
+    bool prefer_trunk = false;
+    if (opt_.metal_balanced) {
+        drop_expert_pages();
         metal_cap = metal_cache_limit_ != SIZE_MAX ? metal_cache_limit_ : metal_host_headroom();
+        if (metal_piecewise_ && metal_cache_limit_ == SIZE_MAX && metal_cap != SIZE_MAX)
+            metal_cap += metal_cache_bytes_;
         arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
-        if (arena < all) {
+        if (metal_piecewise_) {
+            // Bound the sum of buffer tails even with one piece per slot.
+            const size_t limit = std::min(free_b - reserve, metal_cap);
+            const size_t tails = 256 * cands.size();
+            arena = std::min(arena, limit > tails ? limit - tails : 0);
+        }
+        // Qwen4 verifies with the trunk alone. Its last (draft) layer runs
+        // one token on the normal hybrid path and never needs prompt staging.
+        // Keep all trunk slots when possible. A distinct draft stride is
+        // essential: follow() can trade only equal strides, so no later swap
+        // can introduce a hole into the GPU router's trunk table.
+        if (metal_piecewise_ && draft_ && expert_cap_ < 0 && layers_.size() == size_t(n_layer_ + 1)) {
+            const size_t stride = layers_.back().slot_bytes;
+            const size_t draft_bytes = stride * n_expert_;
+            prefer_trunk = (arena == all || !metal_pieces_.empty()) && stride &&
+                all >= draft_bytes && arena >= all - draft_bytes &&
+                std::none_of(layers_.begin(), layers_.end() - 1, [=](const Layer& l) {
+                    return l.moe && (!l.slot_bytes || l.slot_bytes == stride);
+                });
+            if (prefer_trunk && arena < all)
+                std::stable_partition(cands.begin(), cands.end(), [&](const Cand& c) { return c.il < n_layer_; });
+        }
+        if (arena < all && !prefer_trunk) {
             if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail + 2 * chunk_bytes_;
             if (!swap_ && opt_.expert_swaps != 0)   // -1 is decided after the cache is filled: as many as it can be
                 metal_stage_need += (size_t) (opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps) * slot_max_;
@@ -2872,7 +3072,12 @@ void Engine::fill_expert_cache() {
     }
 #endif
     if (expert_cap_ > 0 && arena < all) short_of(arena, all);
-    if (arena == 0) return;
+    if (arena == 0) {
+#if defined(STRATA_GPU_METAL)
+        if (metal_piecewise_) metal_place_slots({});
+#endif
+        return;
+    }
     if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
 #ifdef STRATA_VMM_EQUAL_PIECES
         // with equal pieces, a whole number of kArenaPiece, so that its pieces can all be of that size (vmm_map())
@@ -2926,10 +3131,13 @@ void Engine::fill_expert_cache() {
         budget_ = free_b - reserve + other_rows();   // when it holds every expert, the rest goes to the rows first
         for (const Kv& k : kv_) budget_ += k.mapped;
     } else {
-        exp_ = (uint8_t*) dmalloc(arena + 256, "the expert cache");
+#if defined(STRATA_GPU_METAL)
+        if (!metal_piecewise_)
+#endif
+            exp_ = (uint8_t*) dmalloc(arena + 256, "the expert cache");
     }
 #if defined(STRATA_GPU_METAL)
-    metal_cache_bytes_ = arena + 256;
+    if (!metal_piecewise_) metal_cache_bytes_ = arena + 256;
     if (!opt_.metal_balanced)
 #endif
     zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
@@ -2941,6 +3149,25 @@ void Engine::fill_expert_cache() {
         room -= c.bytes;
         taken.push_back(c);
     }
+#if defined(STRATA_GPU_METAL)
+    if (metal_piecewise_ && arena + 256 * metal_pieces_.size() < metal_cache_bytes_) {
+        // Shrink by whole buffers. Avoid freeing a partial buffer only to
+        // allocate a smaller one and fault its surviving weights back in.
+        // taken is still in profile order, so trim the coldest of each size.
+        std::unordered_map<size_t, size_t> requested, held, fit;
+        for (auto c : taken) ++requested[c.bytes];
+        for (auto p : metal_pieces_) {
+            held[p.stride] += p.count;
+            if (fit[p.stride] + p.count <= requested[p.stride]) fit[p.stride] += p.count;
+        }
+        std::erase_if(taken, [&](const Cand& c) {
+            if (requested[c.bytes] >= held[c.bytes]) return false;
+            if (!fit[c.bytes]) return true;
+            --fit[c.bytes];
+            return false;
+        });
+    }
+#endif
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
 #if !defined(STRATA_GPU_METAL)
@@ -2952,6 +3179,21 @@ void Engine::fill_expert_cache() {
         const Layer& L = layers_[(size_t) il];
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (metal_piecewise_) {
+        std::vector<std::pair<int, int>> selected;
+        for (const Cand& c : taken) selected.emplace_back(c.il, c.e);
+        metal_load_slots(selected);
+        if (prefer_trunk) {
+            metal_trunk_cached_ = std::all_of(layers_.begin(), layers_.end() - 1, [](const Layer& l) {
+                return !l.moe || std::all_of(l.slot.begin(), l.slot.end(), [](auto p) { return p != nullptr; });
+            });
+            if (metal_trunk_cached_ && !all_cached() && gpu::metal::prof_level() > 0)
+                std::fprintf(stderr, "strata-poly: Metal trunk resident, hybrid MTP\n");
+        }
+        taken.clear();   // already populated in shared buffers
+    }
 #endif
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
@@ -3004,18 +3246,13 @@ void Engine::fill_expert_cache() {
     }
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) {
-        if (arena + 256 > exp_at_) {
+        if (!metal_piecewise_ && arena + 256 > exp_at_) {
             if (void* hv = gpu::host_view(exp_ + exp_at_)) std::memset(hv, 0, arena + 256 - exp_at_);
             else zero_vram(exp_ + exp_at_, arena + 256 - exp_at_);
         }
-        const size_t used_host = exp_at_ + 256 + metal_stage_need;
+        const size_t used_host = (metal_piecewise_ ? metal_cache_bytes_ : exp_at_ + 256) + metal_stage_need;
         metal_warm_bytes_ = arena == all && metal_cap > used_host ? metal_cap - used_host : 0;
-        for (const Layer& L : layers_) {
-            if (!L.moe) continue;
-            drop_file_pages(L.exp_gate, (size_t) n_expert_ * L.gu_stride);
-            if (L.gu_stride == L.gu_bytes) drop_file_pages(L.exp_up, (size_t) n_expert_ * L.u_stride);
-            drop_file_pages(L.exp_down, (size_t) n_expert_ * L.d_bytes);
-        }
+        drop_expert_pages();
     }
 #endif
     if (full_bytes_ == 0) {
@@ -3027,7 +3264,7 @@ void Engine::fill_expert_cache() {
 void Engine::ensure_stage() {
     if (!mmq_ || stage_) return;
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced && all_cached()) return;
+    if (opt_.metal_balanced && trunk_cached()) return;
 #endif
     if (stage_trims_) {
         // whole pieces of kArenaPiece, all of one size: native Fedora's ROCm 7.2.4 (an RX 9070 XT) refused the 8 MiB
@@ -3110,23 +3347,28 @@ void Engine::resize_card_cache(int mib) {
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
     for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
-    for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
+#if defined(STRATA_GPU_METAL)
+    if (!metal_piecewise_) metal_cache_bytes_ = 0;
+#endif
     refill_.clear();
     staged_il_ = -1;
     ring_il_ = -1;
     cached_ = 0;
     exp_at_ = 0;
-    if (exp_ && vmm_) {
-        vmm_unmap(arena_, 0);
-        exp_ = nullptr;
-    } else if (exp_) {
-        dev_allocs_.erase(std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) exp_));
-        ck(cudaFree(exp_), "resize");
-        exp_ = nullptr;
-    }
 #if defined(STRATA_GPU_METAL)
-    metal_cache_bytes_ = 0;
+    if (!metal_piecewise_)
 #endif
+    {
+        for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
+        if (exp_ && vmm_) {
+            vmm_unmap(arena_, 0);
+            exp_ = nullptr;
+        } else if (exp_) {
+            dev_allocs_.erase(std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) exp_));
+            ck(cudaFree(exp_), "resize");
+            exp_ = nullptr;
+        }
+    }
     opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
@@ -4150,7 +4392,7 @@ void Engine::load(const Options& o) {
 #endif
     trim_stage();
     ensure_stage();
-    if (mmq_ && !all_cached()) stage_pins();
+    if (mmq_ && !trunk_cached()) stage_pins();
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
     // mapping the attention caches - finds what it expects.
@@ -7084,7 +7326,7 @@ bool Engine::card_moe(int n) {
 #if !defined(STRATA_GPU_METAL)
     if (ecard_ && !bell) return false;
 #endif
-    const bool mirrored = !all_cached() && !bell;   // with the doorbell the misses are the host's, not the mirror's
+    const bool mirrored = !trunk_cached() && !bell;   // with the doorbell the misses are the host's, not the mirror's
     const auto far_of = [&](int il, int e) -> void* {
         return layers_[(size_t) il].slot[(size_t) e] ? nullptr : (void*) mirror(il, e);
     };
@@ -7193,6 +7435,9 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+#if defined(STRATA_GPU_METAL)
+    if (metal_sum_in_tail(L, n)) return true;
+#endif
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if !defined(STRATA_GPU_METAL)
@@ -10219,7 +10464,7 @@ void Engine::carry_in(int64_t from, int n) {
 
 void Engine::wait_decode(const char* stage, [[maybe_unused]] bool poll) {
 #if defined(STRATA_GPU_METAL)
-    if (poll && metal_poll_decode_ && all_cached()) {
+    if (poll && metal_poll_decode_ && trunk_cached()) {
         ck(gpu::metal::synchronize_decode(cs(st_)), stage);
         return;
     }

@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -794,6 +795,7 @@ protected:
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
     virtual void metal_prepare_token(int32_t) {}
+    virtual bool metal_sum_in_tail(const Layer&, int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }
     virtual bool metal_decode_product(const Dev&, const float*, float*, int) { return false; }
 #endif
@@ -991,6 +993,15 @@ protected:
     void metal_cover(int64_t end);
     virtual void metal_resize_cache(size_t limit);
     bool metal_mind_memory();
+    // Only Qwen4 opts into independently releasable buffers. Other engines
+    // may use offsets relative to a single expert arena.
+    bool metal_piecewise_ = false;
+    bool metal_trunk_cached_ = false;
+    struct MetalPiece { uint8_t* base; size_t stride, count; };
+    std::vector<MetalPiece> metal_pieces_;
+    std::unordered_map<size_t, std::vector<uint8_t*>> metal_place_slots(
+        const std::vector<std::pair<size_t, uint8_t**>>& wanted);
+    void metal_load_slots(const std::vector<std::pair<int, int>>& selected);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
@@ -1351,7 +1362,13 @@ protected:
     int* d_nfetch_ = nullptr;
     int32_t* d_use_ = nullptr;                    ///< per (layer, expert): picks of calls routed on the card
     std::vector<int32_t> h_use_;
-    bool card_routes() const { return all_cached() || card_far_; }
+    bool trunk_cached() const {
+#if defined(STRATA_GPU_METAL)
+        if (metal_trunk_cached_) return true;
+#endif
+        return all_cached();
+    }
+    bool card_routes() const { return trunk_cached() || card_far_; }
     // The doorbell (bells()): a token routed on the card with experts outside VRAM.  moe_card() rings h_bell_ with the
     // ones the card lacks and multiplies the others, their misses reading zero_slot_ (d_zslots_); the host's threads
     // compute the misses (bell_serve()) while the card goes on, and the card adds their sum (bell_add()) before the

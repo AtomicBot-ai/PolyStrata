@@ -163,17 +163,18 @@ int attention(g::Stream s) {
     return bad + compare(out.read(8192), ref.read(8192), "causal attention");
 }
 
-int hc(g::Stream s) {
-    Matrix down(256, 8192, GGML_TYPE_Q8_0), inj(4, 8192, GGML_TYPE_Q8_0), up(8192, 256, GGML_TYPE_Q8_0);
+int hc(g::Stream s, bool five = false) {
+    const auto type = five ? GGML_TYPE_Q5_K : GGML_TYPE_Q8_0;
+    Matrix down(256, 8192, type), inj(4, 8192, type), up(8192, 256, type);
     Buffer d(down.data.size()), g(inj.data.size()), u(up.data.size());
     down.upload(d);
     inj.upload(g);
     up.upload(u);
     auto x = values(16384);
     Buffer in(x), low(512 * 4), inject(8 * 4), out(4096 * 4), dense(16384 * 4);
-    q4_run(s, 520, {{d.ptr, g.ptr, in.ptr, low.ptr, inject.ptr}, Q4Op::HcDown, 2, 260});
-    q4_run(s, 256, {{u.ptr, low.ptr, in.ptr, out.ptr}, Q4Op::HcUp, 2});
-    q4_run(s, 2048, {{u.ptr, low.ptr, dense.ptr}, Q4Op::DenseQ8, 2, 8192, 256});
+    q4_run(s, 520, {{d.ptr, g.ptr, in.ptr, low.ptr, inject.ptr}, Q4Op::HcDown, 2, 260, int(five)});
+    q4_run(s, 256, {{u.ptr, low.ptr, in.ptr, out.ptr}, Q4Op::HcUp, 2, 0, int(five)});
+    if (!five) q4_run(s, 2048, {{u.ptr, low.ptr, dense.ptr}, Q4Op::DenseQ8, 2, 8192, 256});
     ck(g::stream_synchronize(s));
     std::vector<float> l(512), a(8), o(4096), y(16384);
     for (int t = 0; t < 2; ++t) {
@@ -196,7 +197,22 @@ int hc(g::Stream s) {
     return compare(in.read(16384), original.read(16384), "residual") +
            compare(normalized.read(16384), expected.read(16384), "injected RMS") +
            compare(inject.read(8), a, "injection") + compare(out.read(4096), o, "HC") +
-           compare(dense.read(16384), y, "Q8");
+           (five ? 0 : compare(dense.read(16384), y, "Q8"));
+}
+int dense_k(g::Stream s) {
+    Matrix w(67, 2048, GGML_TYPE_Q6_K);
+    auto x = values(4096);
+    Buffer weights(w.data.size()), input(x), out(134 * sizeof(float));
+    w.upload(weights);
+    q4_run(s, 17, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 2, 67, 2048});
+    ck(g::stream_synchronize(s));
+    std::vector<float> ref(134);
+    for (int i = 0; i < 134; ++i) ref[i] = w.dot(i % 67, x.data() + (i / 67) * 2048);
+    int bad = compare(out.read(134), ref, "Q6 pair");
+    q4_run(s, 17, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 1, 67, 2048});
+    ck(g::stream_synchronize(s));
+    ref.resize(67);
+    return bad + compare(out.read(67), ref, "Q6 single");
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -214,7 +230,9 @@ int main(int argc, char** argv) {
         bad += attention(s);
     if (which == "all" || which == "hc")
         bad += hc(s);
-    if (which != "all" && which != "shared" && which != "gdn" && which != "experts" && which != "attention" &&
+    if (which == "all" || which == "iq") bad += hc(s, true);
+    if (which == "all" || which == "iq" || which == "q6") bad += dense_k(s);
+    if (which != "q6" && which != "iq" && which != "all" && which != "shared" && which != "gdn" && which != "experts" && which != "attention" &&
         which != "hc")
         throw std::runtime_error("unknown Qwen4 case");
     ck(g::stream_destroy(s));

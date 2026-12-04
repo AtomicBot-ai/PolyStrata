@@ -45,6 +45,42 @@ public:
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
         cached_ = 0; metal_cache_bytes_ = size_t(1) << 20;
     }
+    void piece_test() {
+        metal_piecewise_ = true;
+        auto& slots = layers_[0].slot;
+        slots.resize(4);
+        const auto before = allocations();
+        auto place = [&](std::initializer_list<int> ids) {
+            std::vector<std::pair<size_t, uint8_t**>> wanted;
+            for (int i : ids) wanted.emplace_back(512, &slots[i]);
+            auto vacant = metal_place_slots(wanted);
+            for (int i : ids) if (!slots[i] && !vacant[512].empty()) {
+                slots[i] = vacant[512].back();
+                vacant[512].pop_back();
+                *static_cast<unsigned char*>(g::host_view(slots[i])) = static_cast<unsigned char>(i + 1);
+            }
+        };
+        place({0, 1});
+        auto* first = slots[0];
+        place({0, 1, 2, 3});
+        require(first == slots[0] && allocations() == before + 2, "growth replaced the retained piece");
+        std::swap(slots[1], slots[3]); // simulate a live trade before retirement
+        place({0, 1});
+        require(first == slots[0] && slots[1] && !slots[2] && !slots[3] && allocations() == before + 1,
+                "shrink did not preserve live owners");
+        require(*static_cast<unsigned char*>(g::host_view(slots[1])) == 4, "moved expert lost its weights");
+        g::metal::testing::fail_allocation_after(0);
+        place({0, 1, 2, 3});
+        g::metal::testing::fail_allocation_after(-1);
+        require(slots[0] == first && slots[1] && !slots[2] && !slots[3], "failed growth lost resident slots");
+        place({});
+        require(!exp_ && !metal_cache_bytes_ && allocations() == before, "empty cache retained a piece");
+        policy_fixture();
+        host = (uint64_t(4) << 30) - (uint64_t(128) << 20);
+        require(!mind(), "small host fluctuation evicted experts");
+        host = uint64_t(3) << 30;
+        require(mind() && resized_to == 0, "host pressure did not shrink immediately");
+    }
     bool mind() { return metal_mind_memory(); }
     void freeze_policy() { freeze_experts_ = true; }
     void fill(unsigned char byte) {
@@ -136,9 +172,11 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 };
 
-int main() {
+int main(int argc, char** argv) {
     try {
         g::metal::set_scoped_residency(true);
+        { MemoryEngine e; e.piece_test(); }
+        if (argc == 2 && std::string(argv[1]) == "pieces") return 0;
         {
             MemoryEngine e;
             require(e.capacity() == 4096 * 8 && e.covered() == 4096, "balanced KV is not initially 4096 rows");

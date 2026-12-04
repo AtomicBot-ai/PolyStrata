@@ -24,6 +24,7 @@ enum class Q4Op : int {
     ExpertGate = 19,
     ExpertDown = 20,
     HcNorm = 21,
+    DenseK = 22,
 };
 struct Q4Args {
     const void* p[6];
@@ -70,6 +71,13 @@ inline void q4_dispatch(void* stream, unsigned groups, Args a, const char* name,
 inline void q4_run(void* stream, unsigned groups, Q4Args a) {
     const char* name = "q4_op";
     switch (a.op) {
+    case Q4Op::DenseK: {
+        using A = gpu::metal::Access;
+        const A modes[6] = {A::R, A::R, A::W};
+        const size_t sizes[6] = {size_t(a.pos) * (a.stride / 256) * 210, size_t(a.n) * a.stride * 4,
+                                 size_t(a.n) * a.pos * 4};
+        return q4_dispatch(stream, groups, a, a.n == 2 ? "q4_dense_q6_pair" : "q4_dense_q6", 128, false, modes, sizes);
+    }
     case Q4Op::DenseQ8: {
         // Independent projections share an input. Give Metal exact ranges so
         // it can schedule them together, as Window::layer does.
@@ -88,10 +96,12 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         name = "q4_hc_norm";
         break;
     case Q4Op::HcDown:
+        if (a.stride) return q4_dispatch(stream, groups, a, "q4_hc_down_5", 256);
         groups /= a.n;
         name = a.n == 2 ? "q4_down_pair" : "q4_hc_down";
         break;
     case Q4Op::HcUp:
+        if (a.stride) return q4_dispatch(stream, groups, a, "q4_hc_up_5", 256);
         groups /= a.n;
         name = a.n == 2 ? "q4_up_pair" : "q4_hc_up";
         break;

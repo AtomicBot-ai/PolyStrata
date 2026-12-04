@@ -197,6 +197,62 @@ done
 For the checkpoint probe, append `--kv-whole` to allocate KV at startup and use 256-token
 prompt chunks. For the live resize check, append `--mtp` to `qwen4_resize.py`'s arguments.
 
+### Incremental Metal expert cache (opt-in)
+
+For Qwen4 in balanced mode, run the rebuilt Poly binary with
+
+```sh
+unset STRATA_FREEZE_EXPERTS STRATA_GPU_EXPERTS
+export STRATA_POLY_QWEN4_METAL_PIECES=1
+export STRATA_POLY_QWEN4_SPIN=1
+"$POLY" --model "$GGUF" --serve --qwen4-mtp --window 2 --ple-io mmap --prompt-batch 64
+```
+
+Spin polling is optional and uses CPU time. Unset the pieces variable to restore the
+original cache and IQ paths. Keep both expert overrides unset for live resizing.
+
+Poly keeps experts in separate buffers of roughly 256 MiB. On shrink it moves still
+wanted slots out of retiring buffers and releases those buffers. Growth reads missing
+weights and can still pause a request. When the draft layer has a distinct slot size,
+Poly can keep all 40 main layers on the fast GPU path while some draft experts run on CPU.
+For host pressure alone, shrinking starts below 3.5 GiB available and targets 4 GiB.
+This spends up to 512 MiB of the usual margin to avoid repeated small resizes. GPU
+reserves and peak checks for growing KV still apply.
+
+Development measurements on M4 Max, 48 GiB, warm greedy decode, 43 input and 128
+output tokens, live resizing enabled. Rates are median streamed tokens/s. TTFT is
+the median time to first token with MTP. The runs include the kernel changes and
+polling. Memory pressure and the fraction of guesses accepted affect the result.
+
+| AtomicChat weights | Previous MTP | New without MTP | New MTP | TTFT (ms) | Runs per new mode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AD-Q4_K_M-Compact | 60.8 | — | 113.5 | 246 | 5 |
+| IQ3_S | 108.0 | 80.7 | 111.2 | 239 | 3 |
+| IQ2_XS | 72.4 | 70.1 | 88.8 | 235 | 3 |
+
+All five Compact runs (112.45 to 114.53) matched the previous greedy control.
+Separate single runs with 256 and 2048 input tokens reported 99.8 and 79.6 tokens/s
+inside the engine. The short result does not predict sustained long-context speed.
+
+IQ3 reuses indexed expert products with fused routing and residual addition. IQ2
+uses direct Q5_K projections and shares Q6_K unpacking across the two verification
+rows. IQ timings precede the final cache budget changes. Within each IQ format the
+new greedy IDs matched with and without MTP on this prompt. Both differed from the
+old arithmetic path. These checks do not measure model quality.
+
+In a Compact pressure probe a small shrink took 31 ms. A larger shrink from 10336
+to 5530 slots took 517 ms with no weight reload. Hybrid decode fell to 14.3 tokens/s.
+Restoring 10496 slots from 6017 took 5.04 seconds.
+
+On the final build the growing-KV check shrank the cache from 10496 to 5928 slots
+in 499 ms. It exercised CPU and GPU experts, recovered all slots, reused 8191 prompt
+tokens and reproduced all 16 continuation IDs. Run it with the same environment
+and 8192 input IDs.
+
+```sh
+python3 tools/bench/qwen4_resize.py "$POLY" "$GGUF" "$IDS" --mtp
+```
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the

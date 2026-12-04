@@ -493,51 +493,6 @@ kernel void q4_dense_q8(constant Q4Args& a [[buffer(0)]], uint i [[thread_positi
         a.z[token * rows + row] = acc;
 }
 
-// Adapted from Strata gr.metal gr_down_f<8,8> and gr_up_f. Each down
-// row spans eight SIMD groups. The last four rows produce the injection.
-kernel void q4_hc_down(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
-                       uint b [[threadgroup_position_in_grid]]) {
-    const uint row = b % a.pos, t = b / a.pos;
-    device const ushort* w = (device const ushort*)(row < 256 ? a.x : a.y) + (row % 256) * 256 * 17;
-    device const float4* x = (device const float4*)(a.z + t * 8192);
-    threadgroup float part[8];
-    float dot = simd_sum(q4_q8_dot(w + 17 * i, x + 8 * i));
-    if (!(i % 32))
-        part[i / 32] = dot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!i) {
-        float v = 0;
-        for (uint k = 0; k < 8; ++k)
-            v += part[k];
-        if (row < 256) {
-            v *= .25f;
-            a.w[t * 256 + row] = v / (1.f + exp(-v));
-        } else
-            a.u[t * 4 + row - 256] = v;
-    }
-}
-
-// Four lanes per up row. Mix sixteen output channels in the same dispatch.
-kernel void q4_hc_up(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
-                     uint b [[threadgroup_position_in_grid]]) {
-    const uint t = b / 128, d = (b % 128) * 16, c = i / 64, j = (i / 4) % 16, lane = i % 4;
-    device const ushort* w = (device const ushort*)a.x + (c * 2048 + d + j) * 8 * 17;
-    device const float4* x = (device const float4*)(a.y + t * 256);
-    float v = q4_q8_dot(w + 17 * lane, x + 8 * lane) + q4_q8_dot(w + 17 * (lane + 4), x + 8 * (lane + 4));
-    v += simd_shuffle_xor(v, 2);
-    v += simd_shuffle_xor(v, 1);
-    threadgroup float gate[64];
-    if (!lane)
-        gate[c * 16 + j] = 1.f / (1.f + exp(-v));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < 16) {
-        float sum = 0;
-        for (uint k = 0; k < 4; ++k)
-            sum = fma(a.z[t * 8192 + k * 2048 + d + i], gate[k * 16 + i], sum);
-        a.w[t * 2048 + d + i] = .25f * sum;
-    }
-}
-
 // Window::layer's M4 expert tiles. Read two adjacent 32-value subblocks
 // from a common packed byte plane. Each has its own scale and minimum.
 template <bool Five> inline float q4_k64(device const uchar* block, uint pair, device const float4* x) {
@@ -565,29 +520,123 @@ template <bool Five> inline float q4_k64(device const uchar* block, uint pair, d
     return sum;
 }
 
+
+// Adapted from Strata gr.metal gr_down_f<8,8> and gr_up_f. Each down
+// row spans eight SIMD groups. The last four rows produce the injection.
+template <bool Five> kernel void q4_hc_down_impl(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                       uint b [[threadgroup_position_in_grid]]) {
+    const uint row = b % a.pos, t = b / a.pos;
+    device const uchar* weights = (device const uchar*)(row < 256 ? a.x : a.y);
+    device const float4* x = (device const float4*)(a.z + t * 8192);
+    threadgroup float part[8];
+    float dot;
+    if (Five) {
+        // A row spans 32 blocks of four 64-value slices.
+        dot = i < 128 ? q4_k64<true>(weights + ((row % 256) * 32 + i / 4) * 176, i % 4, x + 16 * i) : 0.f;
+    } else {
+        device const ushort* w = (device const ushort*)weights + (row % 256) * 256 * 17;
+        dot = q4_q8_dot(w + 17 * i, x + 8 * i);
+    }
+    dot = simd_sum(dot);
+    if (!(i % 32))
+        part[i / 32] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        float v = 0;
+        for (uint k = 0; k < 8; ++k)
+            v += part[k];
+        if (row < 256) {
+            v *= .25f;
+            a.w[t * 256 + row] = v / (1.f + exp(-v));
+        } else
+            a.u[t * 4 + row - 256] = v;
+    }
+}
+
+// Four lanes per up row. Mix sixteen output channels in the same dispatch.
+template <bool Five> kernel void q4_hc_up_impl(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                     uint b [[threadgroup_position_in_grid]]) {
+    const uint t = b / 128, d = (b % 128) * 16, c = i / 64, j = (i / 4) % 16, lane = i % 4;
+    const uint row = c * 2048 + d + j;
+    device const float4* x = (device const float4*)(a.y + t * 256);
+    float v;
+    if (Five)
+        v = q4_k64<true>((device const uchar*)a.x + row * 176, lane, x + 16 * lane);
+    else {
+        device const ushort* w = (device const ushort*)a.x + row * 8 * 17;
+        v = q4_q8_dot(w + 17 * lane, x + 8 * lane) + q4_q8_dot(w + 17 * (lane + 4), x + 8 * (lane + 4));
+    }
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    threadgroup float gate[64];
+    if (!lane)
+        gate[c * 16 + j] = 1.f / (1.f + exp(-v));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 16) {
+        float sum = 0;
+        for (uint k = 0; k < 4; ++k)
+            sum = fma(a.z[t * 8192 + k * 2048 + d + i], gate[k * 16 + i], sum);
+        a.w[t * 2048 + d + i] = .25f * sum;
+    }
+}
+
+template [[host_name("q4_hc_down")]] kernel decltype(q4_hc_down_impl<false>) q4_hc_down_impl<false>;
+template [[host_name("q4_hc_down_5")]] kernel decltype(q4_hc_down_impl<true>) q4_hc_down_impl<true>;
+template [[host_name("q4_hc_up")]] kernel decltype(q4_hc_up_impl<false>) q4_hc_up_impl<false>;
+template [[host_name("q4_hc_up_5")]] kernel decltype(q4_hc_up_impl<true>) q4_hc_up_impl<true>;
+
 // Q6_K stores two 128-value halves, each with four 32-value planes.
 // Its 210-byte block stride only guarantees two-byte alignment.
-inline float q6_dot64(device const uchar* block, uint pair, device const float4* x) {
+template <bool Pair> inline float2 q6_dot(device const uchar* block, uint pair, device const float4* x, uint stride) {
     device const char* scales = (device const char*)(block + 192);
-    float sum = 0;
+    float2 sum = 0;
     for (uint side = 0; side < 2; ++side) {
         uint plane = (pair % 2) * 2 + side;
         device const uchar* low = block + (pair / 2) * 64 + (plane % 2) * 32;
         device const uchar* high = block + 128 + (pair / 2) * 32;
         for (uint halfrow = 0; halfrow < 2; ++halfrow) {
-            float4 acc = 0;
+            float4 acc = 0, other = 0;
             for (uint j = 0; j < 4; ++j) {
                 uint off = 16 * halfrow + 4 * j;
                 uchar4 l = uchar4(low[off], low[off + 1], low[off + 2], low[off + 3]);
                 uchar4 h = uchar4(high[off], high[off + 1], high[off + 2], high[off + 3]);
                 uchar4 q = ((l >> (plane >= 2 ? 4 : 0)) & 15) | (((h >> (2 * plane)) & 3) << 4);
-                acc = fma(float4(q) - 32.f, x[side * 8 + halfrow * 4 + j], acc);
+                const uint k = side * 8 + halfrow * 4 + j;
+                acc = fma(float4(q) - 32.f, x[k], acc);
+                if (Pair) other = fma(float4(q) - 32.f, x[stride + k], other);
             }
-            sum += float(scales[pair * 4 + side * 2 + halfrow]) * (acc.x + acc.y + acc.z + acc.w);
+            float scale = float(scales[pair * 4 + side * 2 + halfrow]);
+            sum.x += scale * (acc.x + acc.y + acc.z + acc.w);
+            if (Pair) sum.y += scale * (other.x + other.y + other.z + other.w);
         }
     }
     return float(*(device const half*)(block + 208)) * sum;
 }
+
+inline float q6_dot64(device const uchar* block, uint pair, device const float4* x) {
+    return q6_dot<false>(block, pair, x, 0).x;
+}
+
+// Reuse the unpacked weights across both verification rows.
+template <bool Pair> kernel void q4_dense_k(constant Q4Args& a [[buffer(0)]],
+                                            uint i [[thread_position_in_threadgroup]],
+                                            uint b [[threadgroup_position_in_grid]]) {
+    const uint row = b * 4 + i / 32;
+    if (row >= uint(a.pos)) return;
+    const uint blocks = a.stride / 256, lane = i % 32;
+    device const uchar* w = (device const uchar*)a.x + ulong(row) * blocks * 210;
+    device const float4* x = (device const float4*)a.y;
+    float2 sum = 0;
+    for (uint j = lane; j < blocks * 4; j += 32)
+        sum += q6_dot<Pair>(w + (j / 4) * 210, j % 4, x + 16 * j, a.stride / 4);
+    sum = simd_sum(sum);
+    if (!lane) {
+        a.z[row] = sum.x;
+        if (Pair) a.z[a.pos + row] = sum.y;
+    }
+}
+template [[host_name("q4_dense_q6")]] kernel decltype(q4_dense_k<false>) q4_dense_k<false>;
+template [[host_name("q4_dense_q6_pair")]] kernel decltype(q4_dense_k<true>) q4_dense_k<true>;
 
 template <bool Five>
 kernel void q4_expert_gate(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],

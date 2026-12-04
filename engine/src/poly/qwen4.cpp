@@ -32,6 +32,8 @@ void Qwen4::load_geometry() {
     opt_.window = opt_.draft ? 2 : 1;
     opt_.draft_vocab = 0;
 #if defined(STRATA_GPU_METAL)
+    const char* pieces = std::getenv("STRATA_POLY_QWEN4_METAL_PIECES");
+    metal_piecewise_ = opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0;
     opt_.graphs = opt_.graphs && opt_.metal_optimize;
     const char* poll = std::getenv("STRATA_POLY_QWEN4_SPIN");
     metal_poll_decode_ = opt_.metal_optimize && poll && std::strcmp(poll, "1") == 0;
@@ -217,13 +219,20 @@ bool compact_experts(const Layer& l) {
            ((l.gu_type == uint32_t(T::Q4_K) && l.d_type == uint32_t(T::Q5_K)) ||
             (l.gu_type == uint32_t(T::Q5_K) && l.d_type == uint32_t(T::Q6_K)));
 }
+bool iq3_experts(const Layer& l) {
+    using T = quant::Type;
+    return !l.mixed() && l.h_s_gate.empty() && l.h_s_up.empty() && l.h_s_down.empty() &&
+           ((l.gu_type == uint32_t(T::IQ3_S) && l.d_type == uint32_t(T::IQ4_XS)) ||
+            (l.gu_type == uint32_t(T::IQ4_XS) && l.d_type == uint32_t(T::Q4_K)));
+}
 } // namespace
 // These three stages share a predicate. Only a fully resident trunk window can leave
 // the shared gate and weighted sum pending until layer_tail. Poly invalidates
 // all recordings when it changes the cache or moves its scratch buffers.
 bool Qwen4::resident_step(const Layer& l, int n) const {
     return (n == 1 || (draft_ && n == 2)) && (!draft_ || &l != &layers_[n_layer_]) && opt_.metal_optimize &&
-           !opt_.dump && all_cached() && d_slots_ && card_rows() >= n * n_used_ && compact_experts(l) &&
+           !opt_.dump && trunk_cached() && d_slots_ && card_rows() >= n * n_used_ &&
+           (compact_experts(l) || (metal_piecewise_ && iq3_experts(l))) &&
            l.gate_inp.type == uint32_t(quant::Type::F32) && l.sh_gate.type == q8 && l.sh_up.type == q8 &&
            l.sh_down.type == q8 && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
 }
@@ -236,7 +245,7 @@ void Qwen4::moe_shared(const Layer& l, int il, int n) {
 
 bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* const* table) {
     // Keep Poly’s router picks and its current slot table.
-    if (!compact_experts(l) || !all_cached())
+    if (!compact_experts(l) || !trunk_cached())
         return false;
     const int rows = n * n_used_;
     const int wide = l.gu_type == uint32_t(quant::Type::Q5_K);
@@ -248,6 +257,10 @@ bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* cons
 }
 
 bool Qwen4::metal_decode_product(const Dev& w, const float* x, float* y, int n) {
+    if (metal_piecewise_ && w.type == uint32_t(quant::Type::Q6_K) && w.n_in % 256 == 0) {
+        q4_run(st_, (w.n_out + 3) / 4, {{w.p, x, y}, Q4Op::DenseK, n, w.n_out, w.n_in});
+        return true;
+    }
     if (w.type != q8 || w.n_in % 32)
         return false;
     const int rows = w.n_out <= 640 ? 4 : 8;
@@ -259,12 +272,14 @@ bool Qwen4::metal_decode_product(const Dev& w, const float* x, float* y, int n) 
 void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
 #if defined(STRATA_GPU_METAL)
     // Window::gr_read, using Poly's per-row buffers and optional final injection.
-    if (opt_.metal_optimize && n <= 2 && m.down.type == q8 && m.up.type == q8 && (!m.inject.p || m.inject.type == q8) &&
+    const bool five = metal_piecewise_ && m.down.type == uint32_t(quant::Type::Q5_K);
+    if (opt_.metal_optimize && n <= 2 && (five || m.down.type == q8) && m.up.type == m.down.type &&
+        (!m.inject.p || m.inject.type == m.down.type) &&
         m.down.scale == 1 && m.up.scale == 1 && m.inject.scale == 1) {
         q4_run(st_, 4 * n, {{r, fp(m.norm), norm_, add, inject_}, Q4Op::HcNorm, n});
         q4_run(st_, n * (m.inject.p ? 260 : 256),
-               {{m.down.p, m.inject.p, norm_, low_, inject_}, Q4Op::HcDown, n, m.inject.p ? 260 : 256});
-        q4_run(st_, n * 128, {{m.up.p, low_, norm_, out}, Q4Op::HcUp, n});
+               {{m.down.p, m.inject.p, norm_, low_, inject_}, Q4Op::HcDown, n, m.inject.p ? 260 : 256, int(five)});
+        q4_run(st_, n * 128, {{m.up.p, low_, norm_, out}, Q4Op::HcUp, n, 0, int(five)});
         return;
     }
 #endif
@@ -369,7 +384,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     // A rejected second token restores Poly's ordinary snapshot of row zero.
     // Keep the general recurrence for split CPU windows and longer prompts.
     if (opt_.metal_optimize && b.gdn && (n == 1 || (draft_ && n == 2)) && snap_bits_ <= 1 && !rows_of_ &&
-        (!draft_ || all_cached())) {
+        (!draft_ || trunk_cached())) {
         lin(b.wqkv, xn_, proj_, n);
         lin(b.wz, xn_, z_, n);
         lin(b.alpha, xn_, alpha_, n);
@@ -395,6 +410,9 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     dbg("hc_ffn", il, xn_, E);
 #if defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
+        // IQ experts use the ordinary indexed products, which consume xq_.
+        // Their final sum can still share the Compact residual kernel.
+        if (!compact_experts(l)) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
         q4_dispatch(
             st_, n * 193,
             Q4SharedArgs{{xn_, l.gate_inp.p, b.sh_gate_inp.p, l.sh_gate.p, l.sh_up.p, rl_, sg_, h_}, clamp_shexp_[il]},

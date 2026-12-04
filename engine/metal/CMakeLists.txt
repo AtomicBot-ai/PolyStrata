@@ -465,6 +465,8 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   get_target_property(poly_engine_test_sources strata-poly SOURCES)
   list(REMOVE_ITEM poly_engine_test_sources ${S}/poly/main.cpp)
   add_library(poly_engine_test_host STATIC ${poly_engine_test_sources})
+  target_compile_definitions(poly_engine_test_host PRIVATE STRATA_POLY_QWEN4
+    STRATA_POLY_Q4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal")
   target_include_directories(poly_engine_test_host PUBLIC ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_engine_test_host PUBLIC strata_poly_metal_kernels ggml-cpu ggml-base)
   add_executable(poly_memory_growth poly_tests/memory_growth.cpp)
