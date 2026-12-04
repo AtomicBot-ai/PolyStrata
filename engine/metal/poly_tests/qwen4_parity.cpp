@@ -39,7 +39,7 @@ struct Matrix {
     void upload(Buffer& b) const { b.put(data.data(), data.size()); }
 };
 
-int shared(g::Stream s, bool six) {
+int shared(g::Stream s, bool six, bool pair = false) {
     Matrix w(1024, 2048, six ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0);
     auto x = values(4096), router = values(257 * 2048, .002f), d = values(16 * 2048), weights = values(16, .15f),
          fo = values(4096, .2f), inj = values(8), residual = values(16384);
@@ -50,9 +50,12 @@ int shared(g::Stream s, bool six) {
     // Keep the shared router in a separate allocation, as in the model.
     Buffer scalar(2048 * 4);
     scalar.put(router.data() + 256 * 2048, 2048 * 4);
-    q4_dispatch(s, 386,
+    q4_dispatch(s, pair ? 193 : 386,
                 Q4SharedArgs{{input.ptr, r.ptr, scalar.ptr, gate.ptr, up.ptr, scores.ptr, sg.ptr, hidden.ptr}, .3f},
-                six ? "q4_shared_q6" : "q4_shared", 128);
+                pair  ? "q4_shared_q6_pair"
+                : six ? "q4_shared_q6"
+                      : "q4_shared",
+                128);
     q4_dispatch(s, 16, Q4Args{{experts.ptr, wt.ptr, down.ptr, sg.ptr, inject.ptr, out.ptr}, Q4Op::Inject, 2},
                 "q4_combine", 256);
     ck(g::stream_synchronize(s));
@@ -206,12 +209,26 @@ int hc(g::Stream s, bool five = false) {
             o[2048 * t + j % 2048] += .25f * x[8192 * t + j] / (1 + std::exp(-z));
         }
     }
+    // A rejected proposal keeps the first row. An accepted one keeps both.
+    // Check each against an independent single-token launch before reusing in.
+    int pair_bad = 0;
+    if (five) {
+        Buffer single(4096 * sizeof(float)), single_inject(8 * sizeof(float));
+        for (int t = 0; t < 2; ++t) {
+            float* input = in.as() + t * 8192;
+            q4_run(s, 260, {{d.ptr, g.ptr, input, low.ptr, single_inject.as() + t * 4}, Q4Op::HcDown, 1, 260, 1});
+            q4_run(s, 128, {{u.ptr, low.ptr, input, single.as() + t * 2048}, Q4Op::HcUp, 1, 0, 1});
+        }
+        ck(g::stream_synchronize(s));
+        pair_bad = compare(single.read(4096), out.read(4096), "Q5 verify rows", 0) +
+                   compare(single_inject.read(8), inject.read(8), "Q5 verify injection", 0);
+    }
     Buffer original(x), scale(values(8192)), normalized(16384 * 4), expected(16384 * 4);
     q4_run(s, 8, {{original.ptr, inject.ptr, out.ptr}, Q4Op::Inject, 2});
     q4_run(s, 8, {{original.ptr, scale.ptr, expected.ptr}, Q4Op::StreamNorm, 2});
     q4_run(s, 8, {{in.ptr, scale.ptr, normalized.ptr, out.ptr, inject.ptr}, Q4Op::HcNorm, 2});
     ck(g::stream_synchronize(s));
-    return compare(in.read(16384), original.read(16384), "residual") +
+    return pair_bad + compare(in.read(16384), original.read(16384), "residual") +
            compare(normalized.read(16384), expected.read(16384), "injected RMS") +
            compare(inject.read(8), a, "injection") + compare(out.read(4096), o, "HC") +
            (five ? 0 : compare(dense.read(16384), y, "Q8"));
@@ -232,15 +249,16 @@ int dense_k(g::Stream s) {
     auto x = values(4096);
     Buffer weights(w.data.size()), input(x), out(134 * sizeof(float));
     w.upload(weights);
-    q4_run(s, 17, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 2, 67, 2048});
+    q4_run(s, 9, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 2, 67, 2048});
     ck(g::stream_synchronize(s));
     std::vector<float> ref(134);
     for (int i = 0; i < 134; ++i) ref[i] = w.dot(i % 67, x.data() + (i / 67) * 2048);
-    int bad = compare(out.read(134), ref, "Q6 pair");
-    q4_run(s, 9, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 1, 67, 2048});
+    auto pair = out.read(134);
+    int bad = compare(pair, ref, "Q6 pair");
+    for (int t = 0; t < 2; ++t)
+        q4_run(s, 9, {{weights.ptr, input.as() + t * 2048, out.as() + t * 67}, Q4Op::DenseK, 1, 67, 2048});
     ck(g::stream_synchronize(s));
-    ref.resize(67);
-    return bad + compare(out.read(67), ref, "Q6 single");
+    return bad + compare(out.read(134), ref, "Q6 single") + compare(pair, out.read(134), "Q6 verify rows", 0);
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -249,7 +267,7 @@ int main(int argc, char** argv) {
     const std::string_view which = argc == 2 ? argv[1] : "all";
     int bad = 0;
     if (which == "all" || which == "shared")
-        bad += shared(s, false) + shared(s, true);
+        bad += shared(s, false) + shared(s, true) + shared(s, true, true);
     if (which == "all" || which == "gdn")
         bad += recurrent(s);
     if (which == "all" || which == "route")

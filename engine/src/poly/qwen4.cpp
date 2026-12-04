@@ -251,7 +251,7 @@ bool Qwen4::metal_submit_after_layer(int il) const {
     // Give Metal the first layer immediately. As the GPU falls behind the
     // encoder, larger batches amortize submission. Keep the last layers
     // together with the output head. No host wait or change to slot ownership.
-    return (il == 0 || il == 3 || il == 11 || il == 23) && metal_piecewise_ && !draft_ && opt_.metal_optimize &&
+    return (il == 0 || il == 3 || il == 11 || il == 23) && metal_piecewise_ && opt_.metal_optimize &&
            iq2_experts(layers_[il]);
 }
 
@@ -293,7 +293,7 @@ bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* cons
 
 bool Qwen4::metal_decode_product(const Dev& w, const float* x, float* y, int n) {
     if (metal_piecewise_ && w.type == uint32_t(quant::Type::Q6_K) && w.n_in % 256 == 0) {
-        const int rows = n == 1 ? 8 : 4;
+        constexpr int rows = 8;
         q4_run(st_, (w.n_out + rows - 1) / rows, {{w.p, x, y}, Q4Op::DenseK, n, w.n_out, w.n_in});
         return true;
     }
@@ -450,10 +450,14 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         // Their final sum can still share the Compact residual kernel.
         if (iq3_experts(l))
             kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+        const bool pair = n == 2 && l.sh_gate.type != q8;
         q4_dispatch(
-            st_, n * 193,
+            st_, pair ? 193 : n * 193,
             Q4SharedArgs{{xn_, l.gate_inp.p, b.sh_gate_inp.p, l.sh_gate.p, l.sh_up.p, rl_, sg_, h_}, clamp_shexp_[il]},
-            l.sh_gate.type == q8 ? "q4_shared" : "q4_shared_q6", 128);
+            l.sh_gate.type == q8 ? "q4_shared"
+            : pair               ? "q4_shared_q6_pair"
+                                 : "q4_shared_q6",
+            128);
         return;
     }
 #endif

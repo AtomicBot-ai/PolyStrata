@@ -9761,7 +9761,7 @@ void Engine::run(const int32_t* tokens, int n) {
         tail(il, n, (size_t) n - 1);
 #if defined(STRATA_GPU_METAL)
         // Start GPU work while the host encodes the following layers.
-        if (n == 1 && card && trunk_cached() && metal_submit_after_layer(il))
+        if ((n == 1 || (windowed_ && n == 2)) && card && trunk_cached() && metal_submit_after_layer(il))
             ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "submitting decode layers");
 #endif
     }

@@ -318,6 +318,48 @@ in 4.06 seconds. Both requests reused 257 prompt tokens and reproduced the same
 16-token continuation. The pressure check used the four-submission development
 build before the final router bounds guard and launch-size cleanup.
 
+### Paired IQ2_XS verification on Metal
+
+Use the pieces and polling switches above with the IQ2_XS file. Leave expert
+placement automatic. For one proposal per check, run
+
+```sh
+"$POLY" --model "$GGUF" --serve --qwen4-mtp --window 2 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216 --prompt-batch 64
+```
+
+Strata's Metal window reuses weights across verification rows. Poly now shares
+Q6_K unpacking with the single-row layout, reads each Q5_K hyper-connection
+block once per pair, and evaluates the router and shared Q6_K expert for both
+rows together. The four early submissions also run during verification when
+the trunk fits. Poly still selects which experts to keep and handles rejected
+proposals with its existing snapshots. No second weight copy is required.
+
+On M4 Max with 48 GiB, the 43-token prompt and 128 greedy output tokens gave
+131.38 streamed tokens/s with MTP (median of five, range 129.89 to 132.51).
+Median time to first token was 227 ms. The earlier MTP median was 105.49.
+Q6_K and early submission together reached 122.55 during development. Adding
+paired Q5_K reached 128.96. Moving the draft router to a GPU slot table gave
+128.25, so the final build keeps the usual draft routing and eviction path.
+
+Without MTP the same build gave 104.77 tokens/s and 223 ms (three runs).
+All eight short replies matched. The Metal parity cases compare both Q5_K and
+Q6_K verification rows with separate single-token launches at zero tolerance.
+The shared router, shared expert and Q8_0 path were also
+checked against numerical references.
+
+For the 2048-token prompt in cases(), engine decode over 256 output tokens
+was 99.6 tokens/s without MTP. With MTP it was 120.6 in a fresh process and
+91.1 in one run after a resize. In a separate same-process control with no
+prefix reuse or parked conversations, MTP gave 120.9 before eviction, 121.3
+after full recovery and 121.0 on the next request. All continuations matched.
+Prompt processing took 8.0 seconds before eviction and 12.6 seconds on both
+later requests. The cause of the slower prefill is unresolved.
+
+With MTP, raising the reserve to 31000 MiB released 6495 of 10496 slots in
+250 ms. The hybrid request ran at 13.3 tokens/s. Releasing the reserve restored
+all slots in 3.86 seconds. Both requests reused 257 prompt tokens and produced
+the same 16 tokens as the full-cache control.
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the
