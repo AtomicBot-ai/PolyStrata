@@ -688,7 +688,7 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
 constexpr unsigned kSpinSkipMax = 4;   // cap backoff so long prefill waits do not trap subsequent decode waits in sleep
 
 // handler: wait for the completion handler itself, which drops the buffer's holds on the allocations it used
-Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool handler = false) {
+Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool handler = false, bool decode = false) {
     Runtime& r = rt();
     ++r.stats.host_syncs;
     const bool prof = __builtin_expect(r.prof.level > 0, 0);
@@ -708,12 +708,12 @@ Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool hand
             misses = 0;
             backoff = 1;
             skip = 0;
-        } else if (skip > 0) {
+        } else if (!decode && skip > 0) {
             --skip;
         } else {
             const auto t0 = std::chrono::steady_clock::now();
             while (state->timeline->signaledValue() < v && !r.failed.load() &&
-                   std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+                   std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(decode ? 20 : 2)) {
 #if defined(__aarch64__)
                 __asm__ __volatile__("yield");
 #endif
@@ -1404,7 +1404,7 @@ Error stream_destroy(Stream s) {
     sp->rec = nullptr;
     return result;
 }
-Error stream_synchronize(Stream st) {
+static Error synchronize_stream(Stream st, bool decode) {
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     s->hs.parallel_depth = 0;
@@ -1413,8 +1413,10 @@ Error stream_synchronize(Stream st) {
     s->hs.par_indirect.clear();
     s->hs.par_unknown = false;
     flush(s, FlushReason::Sync);
-    return wait_value(s->completion, s->submitted);
+    return wait_value(s->completion, s->submitted, false, decode);
 }
+Error stream_synchronize(Stream st) { return synchronize_stream(st, false); }
+Error metal::synchronize_decode(Stream st) { return synchronize_stream(st, true); }
 Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);

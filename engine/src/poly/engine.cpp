@@ -1785,8 +1785,12 @@ void Engine::metal_resize_cache(size_t limit) {
     const size_t previous_limit = metal_cache_limit_;
     const int previous_reserve = opt_.vram_reserve_mib;
     metal_cache_limit_ = limit;
+    const int before = cached_;
     try {
         resize_card_cache(previous_reserve);
+        // A resize inside run() is invisible to the server's between-request log.
+        if (gpu::metal::prof_level() > 0 && before != cached_)
+            std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (Metal resize)\n", before, cached_);
     } catch (...) {
         metal_cache_limit_ = previous_limit;
         opt_.vram_reserve_mib = previous_reserve;
@@ -5659,6 +5663,9 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && n <= 2 && !rows_per_x && metal_decode_product(w, x, y, n)) return;
+#endif
     if (!xq) {
         // the tokens' blocks are back to back, so they quantize as one long vector
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
@@ -7156,6 +7163,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);   // follow()
         table = d_tab_;
     }
+#else
+    if (opt_.metal_optimize && n <= 2 && metal_decode_experts(L, il, n, table)) return true;
 #endif
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if !defined(STRATA_GPU_METAL)
@@ -9175,6 +9184,10 @@ void Engine::run(const int32_t* tokens, int n) {
         std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
     else
         embed_rows(tokens, pos_, n, h_r_);
+#if defined(STRATA_GPU_METAL)
+    // The previous evaluation is synchronized and no layer has been submitted.
+    if (n == 1 && opt_.metal_optimize && !draft_ && !snap_bits_) metal_prepare_token(tokens[0]);
+#endif
     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
     carry_in(pos_ - pass_at_, n);
@@ -10254,7 +10267,14 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         } else {
             tail();
         }
-        if (want_logits) ck(cudaStreamSynchronize(cs(st_)), "eval");
+        if (want_logits) {
+#if defined(STRATA_GPU_METAL)
+            if (metal_poll_decode_ && n == 1 && !draft_ && all_cached())
+                ck(gpu::metal::synchronize_decode(cs(st_)), "eval");
+            else
+#endif
+                ck(cudaStreamSynchronize(cs(st_)), "eval");
+        }
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);

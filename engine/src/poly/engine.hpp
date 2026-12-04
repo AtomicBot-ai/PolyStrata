@@ -790,6 +790,12 @@ protected:
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+#if defined(STRATA_GPU_METAL)
+    bool metal_poll_decode_ = false;
+    virtual void metal_prepare_token(int32_t) {}
+    virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }
+    virtual bool metal_decode_product(const Dev&, const float*, float*, int) { return false; }
+#endif
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.

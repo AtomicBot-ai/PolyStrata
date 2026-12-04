@@ -109,6 +109,8 @@ struct ProfHint {
     uint64_t flops = 0;
 };
 
+// Poll the normal completion timeline for up to 20 ms before blocking.
+Error synchronize_decode(Stream);
 int prof_level();
 void prof_push_hint(ProfHint h);
 void prof_reset();

@@ -237,3 +237,456 @@ ENTRY {
         a.z[b * 256 + i] = sum / tmp[0];
     }
 }
+
+#ifdef __METAL_VERSION__
+// Select 512 complete pools by four radix passes over nonnegative scores.
+// Prefix sums preserve chronological order, including ties at the cutoff.
+kernel void q4_select(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                      uint b [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint totals[8], chosen[2];
+    const uint count = (a.pos + b) / 4, sg = i / 32;
+    device float* scores = a.x + b * a.stride;
+    device uint* ids = (device uint*)a.y + b * 512;
+    uint prefix = 0, mask = 0, need = 512;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = i; j < count; j += 256) {
+            uint k = as_type<uint>(scores[j]);
+            if ((k & mask) == prefix)
+                atomic_fetch_add_explicit(&hist[(k >> shift) & 255], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint n = atomic_load_explicit(&hist[255 - i], memory_order_relaxed);
+        uint above = simd_prefix_exclusive_sum(n);
+        if (i % 32 == 31)
+            totals[sg] = above + n;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < sg; ++j)
+            above += totals[j];
+        if (above < need && above + n >= need) {
+            chosen[0] = 255 - i;
+            chosen[1] = need - above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= chosen[0] << shift;
+        mask |= 255u << shift;
+        need = chosen[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint lo = uint(ulong(count) * i / 256), hi = uint(ulong(count) * (i + 1) / 256);
+    uint equal = 0, greater = 0;
+    for (uint j = lo; j < hi; ++j) {
+        uint k = as_type<uint>(scores[j]);
+        equal += k == prefix;
+        greater += k > prefix;
+    }
+    uint before = simd_prefix_exclusive_sum(equal);
+    if (i % 32 == 31)
+        totals[sg] = before + equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j)
+        before += totals[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint take = min(equal, need - min(need, before));
+    uint offset = simd_prefix_exclusive_sum(greater + take);
+    if (i % 32 == 31)
+        totals[sg] = offset + greater + take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j)
+        offset += totals[j];
+    for (uint j = lo; j < hi; ++j) {
+        uint k = as_type<uint>(scores[j]);
+        if (k > prefix || (k == prefix && take)) {
+            ids[offset++] = j;
+            if (k == prefix)
+                --take;
+        }
+    }
+}
+
+// Each group reads eight selected pools. The last also reads the causal tail.
+// Keep the local softmax maximum and denominator for the cross-group merge.
+kernel void q4_partial(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                       uint b [[threadgroup_position_in_grid]]) {
+    const uint tiles = a.stride, head = b / tiles, part = b % tiles, pos = a.pos + head / 16;
+    const uint lo = (pos + 1) * part / tiles;
+    const uint n = a.w ? 32 + (part == 63 ? pos % 4 + 1 : 0) : (pos + 1) * (part + 1) / tiles - lo;
+    const uint lane = i % 32;
+    device half* key = (device half*)a.y + (head % 16) / 8 * 256;
+    device half* value = (device half*)a.z + (head % 16) / 8 * 256;
+    device float* out = a.u + b * 258;
+    threadgroup uint cell[36];
+    threadgroup float score[36];
+    if (i < n) {
+        if (!a.w)
+            cell[i] = lo + i;
+        else {
+            device uint* ids = (device uint*)a.w + (head / 16) * 512 + part * 8;
+            cell[i] = i < 32 ? ids[i / 4] * 4 + i % 4 : pos / 4 * 4 + i - 32;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = i / 32; j < n; j += 8) {
+        float dot = 0;
+        for (uint k = lane; k < 256; k += 32)
+            dot += a.x[head * 256 + k] * float(key[cell[j] * 512 + k]);
+        dot = simd_sum(dot);
+        if (!lane)
+            score[j] = dot / 16.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = lane < n ? score[lane] : -INFINITY;
+    if (lane + 32 < n)
+        mx = max(mx, score[lane + 32]);
+    mx = simd_max(mx);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < n)
+        score[i] = exp(score[i] - mx);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0, denom = 0;
+    for (uint j = 0; j < n; ++j) {
+        sum += score[j] * float(value[cell[j] * 512 + i]);
+        denom += score[j];
+    }
+    out[i] = sum;
+    if (!i) {
+        out[256] = mx;
+        out[257] = denom;
+    }
+}
+
+kernel void q4_merge(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                     uint b [[threadgroup_position_in_grid]]) {
+    const uint tiles = a.stride;
+    device float* p = a.x + b * tiles * 258;
+    threadgroup float weight[64];
+    float mx = -INFINITY;
+    for (uint j = i % 32; j < tiles; j += 32)
+        mx = max(mx, p[j * 258 + 256]);
+    mx = simd_max(mx);
+    if (i < tiles)
+        weight[i] = exp(p[i * 258 + 256] - mx);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0, denom = 0;
+    for (uint j = 0; j < tiles; ++j) {
+        sum += weight[j] * p[j * 258 + i];
+        denom += weight[j] * p[j * 258 + 257];
+    }
+    a.y[b * 256 + i] = sum / denom;
+}
+
+// Strata's Q8_0 unit (quant.metal), applied directly to Poly's float rows.
+// GGUF only guarantees two-byte alignment within a 34-byte block.
+inline float q4_q8_dot(device const ushort* w, device const float4* x) {
+    // Strata units.metal unit_combine<32> keeps four independent FMA chains.
+    float4 sums = 0;
+    for (uint j = 0; j < 4; ++j) {
+        float4 lo = float4(as_type<char4>(ushort2(w[1 + 2 * j], w[2 + 2 * j])));
+        float4 hi = float4(as_type<char4>(ushort2(w[9 + 2 * j], w[10 + 2 * j])));
+        sums = fma(float4(lo.xy, hi.xy), float4(x[j].xy, x[j + 4].xy), sums);
+        sums = fma(float4(lo.zw, hi.zw), float4(x[j].zw, x[j + 4].zw), sums);
+    }
+    float scale = float(as_type<half>(w[0]));
+    return scale * (sums.x + sums.y) + scale * (sums.z + sums.w);
+}
+
+// Window::gemv uses 16 lanes per ordinary output and 32 for narrow matrices.
+kernel void q4_dense_q8(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                        uint b [[threadgroup_position_in_grid]]) {
+    const uint rows = a.pos, lanes = rows <= 640 ? 32 : 16, tile = 128 / lanes;
+    const uint groups = (rows + tile - 1) / tile;
+    const uint token = b / groups, row = b % groups * tile + i / lanes;
+    const uint blocks = a.stride / 32;
+    float acc = 0;
+    if (row < rows) {
+        device const ushort* w = (device const ushort*)a.x + ulong(row) * blocks * 17;
+        device const float4* x = (device const float4*)(a.y + token * a.stride);
+        for (uint u = i % lanes; u < blocks; u += lanes)
+            acc += q4_q8_dot(w + 17 * u, x + 8 * u);
+    }
+    for (uint d = lanes / 2; d; d /= 2)
+        acc += simd_shuffle_xor(acc, d);
+    if (row < rows && !(i % lanes))
+        a.z[token * rows + row] = acc;
+}
+
+// Adapted from Strata gr.metal gr_down_f<8,8> and gr_up_f. Each down
+// row spans eight SIMD groups. The last four rows produce the injection.
+kernel void q4_hc_down(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                       uint b [[threadgroup_position_in_grid]]) {
+    const uint row = b % a.pos, t = b / a.pos;
+    device const ushort* w = (device const ushort*)(row < 256 ? a.x : a.y) + (row % 256) * 256 * 17;
+    device const float4* x = (device const float4*)(a.z + t * 8192);
+    threadgroup float part[8];
+    float dot = simd_sum(q4_q8_dot(w + 17 * i, x + 8 * i));
+    if (!(i % 32))
+        part[i / 32] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        float v = 0;
+        for (uint k = 0; k < 8; ++k)
+            v += part[k];
+        if (row < 256) {
+            v *= .25f;
+            a.w[t * 256 + row] = v / (1.f + exp(-v));
+        } else
+            a.u[t * 4 + row - 256] = v;
+    }
+}
+
+// Four lanes per up row. Mix sixteen output channels in the same dispatch.
+kernel void q4_hc_up(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                     uint b [[threadgroup_position_in_grid]]) {
+    const uint t = b / 128, d = (b % 128) * 16, c = i / 64, j = (i / 4) % 16, lane = i % 4;
+    device const ushort* w = (device const ushort*)a.x + (c * 2048 + d + j) * 8 * 17;
+    device const float4* x = (device const float4*)(a.y + t * 256);
+    float v = q4_q8_dot(w + 17 * lane, x + 8 * lane) + q4_q8_dot(w + 17 * (lane + 4), x + 8 * (lane + 4));
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    threadgroup float gate[64];
+    if (!lane)
+        gate[c * 16 + j] = 1.f / (1.f + exp(-v));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 16) {
+        float sum = 0;
+        for (uint k = 0; k < 4; ++k)
+            sum = fma(a.z[t * 8192 + k * 2048 + d + i], gate[k * 16 + i], sum);
+        a.w[t * 2048 + d + i] = .25f * sum;
+    }
+}
+
+// Window::layer's M4 expert tiles. Read two adjacent 32-value subblocks
+// from a common packed byte plane. Each has its own scale and minimum.
+template <bool Five> inline float q4_k64(device const uchar* block, uint pair, device const float4* x) {
+    device const uchar* sc = block + 4;
+    device const uint* q = (device const uint*)(block + (Five ? 48 : 16)) + pair * 8;
+    device const uint* high = (device const uint*)(block + 16);
+    float sum = 0;
+    for (uint side = 0; side < 2; ++side) {
+        uint k = 2 * pair + side;
+        uint scale = k < 4 ? sc[k] & 63 : (sc[k + 4] & 15) | ((sc[k - 4] >> 6) << 4);
+        uint bias = k < 4 ? sc[k + 4] & 63 : (sc[k + 4] >> 4) | ((sc[k] >> 6) << 4);
+        float4 dot = 0, xs = 0;
+        for (uint j = 0; j < 8; ++j) {
+            uint codes = (q[j] >> (4 * side)) & 0x0f0f0f0fu;
+            if (Five)
+                codes |= ((high[j] >> k) & 0x01010101u) << 4;
+            float4 v = x[8 * side + j];
+            dot = fma(float4(as_type<uchar4>(codes)), v, dot);
+            xs += v;
+        }
+        device const half* d = (device const half*)block;
+        float4 p = float(d[0]) * float(scale) * dot - float(d[1]) * float(bias) * xs;
+        sum += (p.x + p.y) + (p.z + p.w);
+    }
+    return sum;
+}
+
+// Q6_K stores two 128-value halves, each with four 32-value planes.
+// Its 210-byte block stride only guarantees two-byte alignment.
+inline float q6_dot64(device const uchar* block, uint pair, device const float4* x) {
+    device const char* scales = (device const char*)(block + 192);
+    float sum = 0;
+    for (uint side = 0; side < 2; ++side) {
+        uint plane = (pair % 2) * 2 + side;
+        device const uchar* low = block + (pair / 2) * 64 + (plane % 2) * 32;
+        device const uchar* high = block + 128 + (pair / 2) * 32;
+        for (uint halfrow = 0; halfrow < 2; ++halfrow) {
+            float4 acc = 0;
+            for (uint j = 0; j < 4; ++j) {
+                uint off = 16 * halfrow + 4 * j;
+                uchar4 l = uchar4(low[off], low[off + 1], low[off + 2], low[off + 3]);
+                uchar4 h = uchar4(high[off], high[off + 1], high[off + 2], high[off + 3]);
+                uchar4 q = ((l >> (plane >= 2 ? 4 : 0)) & 15) | (((h >> (2 * plane)) & 3) << 4);
+                acc = fma(float4(q) - 32.f, x[side * 8 + halfrow * 4 + j], acc);
+            }
+            sum += float(scales[pair * 4 + side * 2 + halfrow]) * (acc.x + acc.y + acc.z + acc.w);
+        }
+    }
+    return float(*(device const half*)(block + 208)) * sum;
+}
+
+template <bool Five>
+kernel void q4_expert_gate(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                           uint b [[threadgroup_position_in_grid]]) {
+    const uint r = b / 128, row = b % 128 * 4 + i / 32, lane = i % 32;
+    const int id = ((device int*)a.y)[r];
+    device const uchar* slot = ((device const uchar* device const*)a.x)[id];
+    constexpr uint bytes = Five ? 176 : 144;
+    device const uchar* w = slot + (row * 8 + lane / 4) * bytes;
+    device const float4* x = (device const float4*)(a.z + (r / 8) * 2048 + lane * 64);
+    float g = simd_sum(q4_k64<Five>(w, lane % 4, x));
+    float u = simd_sum(q4_k64<Five>(w + 512 * 8 * bytes, lane % 4, x));
+    if (!lane) {
+        g = min(g, a.theta);
+        a.w[r * 512 + row] = g / (1.f + exp(-g)) * clamp(u, -a.theta, a.theta);
+    }
+}
+
+template <bool Six>
+kernel void q4_expert_down(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                           uint b [[threadgroup_position_in_grid]]) {
+    const uint r = b / 32, row = b % 32 * 64 + (i / 4) * 2, lane = i % 4;
+    const int id = ((device int*)a.y)[r];
+    device const uchar* slot = ((device const uchar* device const*)a.x)[id] + a.stride;
+    device const float4* x = (device const float4*)(a.z + r * 512 + lane * 64);
+    for (uint j = 0; j < 2; ++j) {
+        device const uchar* w = slot + (row + j) * (Six ? 420 : 352);
+        float v = Six ? q6_dot64(w, lane, x) + q6_dot64(w + 210, lane, x + 64)
+                      : q4_k64<true>(w, lane, x) + q4_k64<true>(w + 176, lane, x + 64);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (!lane)
+            a.w[r * 2048 + row + j] = v;
+    }
+}
+template [[host_name("q4_gate_4")]] kernel decltype(q4_expert_gate<false>) q4_expert_gate<false>;
+template [[host_name("q4_gate_5")]] kernel decltype(q4_expert_gate<true>) q4_expert_gate<true>;
+template [[host_name("q4_down_5")]] kernel decltype(q4_expert_down<false>) q4_expert_down<false>;
+template [[host_name("q4_down_6")]] kernel decltype(q4_expert_down<true>) q4_expert_down<true>;
+
+// Single-token GDN, following Strata gdn_step's one group per value head.
+// Poly keeps S transposed and owns the convolution history separately.
+// Four adjacent lanes update each contiguous 128-float column in place.
+struct Q4GdnArgs {
+    device float *qkv, *alpha, *beta, *dt, *decay, *state, *z, *norm, *out, *reserved;
+};
+kernel void q4_gdn(constant Q4GdnArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                   uint h [[threadgroup_position_in_grid]]) {
+    const uint j = i / 4, lane = i % 4, col = h * 128 + j;
+    threadgroup float q[128], k[128], sums[8], y[128], gates[2];
+    if (i < 256) {
+        float v = a.qkv[(i / 128) * 2048 + (h % 16) * 128 + i % 128];
+        float ss = simd_sum(v * v);
+        if (!(i % 32))
+            sums[i / 32] = ss;
+        if (i < 128)
+            q[i] = v;
+        else
+            k[i - 128] = v;
+    }
+    if (!i) {
+        float g = a.alpha[h] + a.dt[h];
+        gates[0] = exp((g > 20 ? g : log(1.f + exp(g))) * a.decay[h]);
+        gates[1] = 1.f / (1.f + exp(-a.beta[h]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 128) {
+        q[i] *= rsqrt(sums[0] + sums[1] + sums[2] + sums[3] + 1.e-6f) * rsqrt(128.f);
+        k[i] *= rsqrt(sums[4] + sums[5] + sums[6] + sums[7] + 1.e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float4* state = (device float4*)(a.state + col * 128);
+    float4 st[8], sk = 0, sq = 0;
+    for (uint r = 0; r < 8; ++r) {
+        uint u = lane + 4 * r;
+        st[r] = state[u] * gates[0];
+        sk = fma(st[r], ((threadgroup float4*)k)[u], sk);
+    }
+    float v = sk.x + sk.y + sk.z + sk.w;
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    float delta = (a.qkv[4096 + col] - v) * gates[1];
+    for (uint r = 0; r < 8; ++r) {
+        uint u = lane + 4 * r;
+        float4 next = fma(((threadgroup float4*)k)[u], float4(delta), st[r]);
+        state[u] = next;
+        sq = fma(next, ((threadgroup float4*)q)[u], sq);
+    }
+    v = sq.x + sq.y + sq.z + sq.w;
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    if (!lane)
+        y[j] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 128) {
+        float ss = simd_sum(y[i] * y[i]);
+        if (!(i % 32))
+            sums[i / 32] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 128) {
+        float inv = rsqrt((sums[0] + sums[1] + sums[2] + sums[3]) / 128.f + 1.e-6f);
+        a.out[h * 128 + i] = y[i] * inv * a.norm[i] / (1.f + exp(-a.z[h * 128 + i]));
+    }
+}
+
+// gr_norm2: fold the pending attention injection into the normalization.
+kernel void q4_hc_norm(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                       uint b [[threadgroup_position_in_grid]]) {
+    threadgroup float part[8];
+    float v[8], ss = 0;
+    float scale = a.w ? 2.f / (1.f + exp(-.25f * a.u[b])) : 0.f;
+    for (uint j = 0; j < 8; ++j) {
+        uint d = j * 256 + i, at = b * 2048 + d;
+        v[j] = a.x[at];
+        if (a.w) {
+            v[j] = fma(scale, a.w[b / 4 * 2048 + d], v[j]);
+            a.x[at] = v[j];
+        }
+        ss = fma(v[j], v[j], ss);
+    }
+    ss = simd_sum(ss);
+    if (!(i % 32))
+        part[i / 32] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0;
+    for (uint j = 0; j < 8; ++j)
+        ss += part[j];
+    float inv = rsqrt(ss / 2048.f + 1.e-6f);
+    for (uint j = 0; j < 8; ++j) {
+        uint d = j * 256 + i;
+        a.z[b * 2048 + d] = v[j] * a.y[b % 4 * 2048 + d] * inv;
+    }
+}
+
+// Strata schedules the router and shared projections together. Poly's router
+// still picks the eight IDs. The shared SwiGLU feeds its down projection.
+struct Q4SharedArgs {
+    device float *x, *router, *shared;
+    device ushort *gate, *up;
+    device float *scores, *sg, *hidden;
+    float limit;
+};
+kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                      uint b [[threadgroup_position_in_grid]]) {
+    const uint row = b * 4 + i / 32, lane = i % 32;
+    device float4* x = (device float4*)a.x;
+    if (row < 512) {
+        float g = 0, u = 0;
+        for (uint j = lane; j < 64; j += 32) {
+            uint off = (row * 64 + j) * 17;
+            g += q4_q8_dot(a.gate + off, x + 8 * j);
+            u += q4_q8_dot(a.up + off, x + 8 * j);
+        }
+        g = min(simd_sum(g), a.limit);
+        u = clamp(simd_sum(u), -a.limit, a.limit);
+        if (!lane)
+            a.hidden[row] = g / (1.f + exp(-g)) * u;
+    } else if (row <= 768) {
+        device float4* w = (device float4*)(row == 768 ? a.shared : a.router + (row - 512) * 2048);
+        float4 acc = 0;
+        for (uint j = lane; j < 512; j += 32)
+            acc = fma(w[j], x[j], acc);
+        float v = simd_sum(acc.x + acc.y + acc.z + acc.w);
+        if (!lane) {
+            if (row == 768)
+                a.sg[0] = v;
+            else
+                a.scores[row - 512] = v;
+        }
+    }
+}
+
+// Fold moe_combine_sh and the residual write into a single pass.
+kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_position_in_grid]]) {
+    float sum = 0;
+    for (uint k = 0; k < 8; ++k)
+        sum += a.y[k] * a.x[k * 2048 + j];
+    sum += a.z[j] / (1.f + exp(-a.w[0]));
+    for (uint c = 0; c < 4; ++c)
+        a.v[c * 2048 + j] += sum * (2.f / (1.f + exp(-.25f * a.u[c])));
+}
+#endif

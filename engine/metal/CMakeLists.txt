@@ -306,6 +306,12 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_QUANT_COMMON="${GGML_COMMON}"
     STRATA_POLY_DEQUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dequant.metal"
     STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal")
+  if(BUILD_TESTING)
+    add_executable(poly_qwen4_parity EXCLUDE_FROM_ALL poly_tests/qwen4_parity.cpp)
+    target_include_directories(poly_qwen4_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+    target_compile_definitions(poly_qwen4_parity PRIVATE STRATA_POLY_Q4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal")
+    target_link_libraries(poly_qwen4_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  endif()
   foreach(t attention quantized recurrent operations nvfp4 mv inkling)
     add_executable(poly_${t}_parity poly_tests/${t}_parity.cpp)
     target_include_directories(poly_${t}_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)

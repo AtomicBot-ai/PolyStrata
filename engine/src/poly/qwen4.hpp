@@ -20,6 +20,14 @@ class Qwen4 final : public Qwen35 {
     void begin_pass() override;
     void load_layer(int) override;
     void alloc_caches() override;
+#if defined(STRATA_GPU_METAL)
+    bool resident_step(const Layer&, int) const;
+    void moe_shared(const Layer&, int, int) override;
+    void reset_call() override { prepared_ = false; } // Discard an unused lookup after an interrupted call.
+    void metal_prepare_token(int32_t) override;
+    bool metal_decode_experts(const Layer&, int, int, const void* const*) override;
+    bool metal_decode_product(const Dev&, const float*, float*, int) override;
+#endif
     void sparse_attention(int, int, int);
     struct Index {
         Dev q, k, qn, kn;
@@ -57,7 +65,9 @@ class Qwen4 final : public Qwen35 {
     uint64_t mult_[3], vocab_[16], offset_[16];
     std::vector<float> host_;
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
-    void mix(const Mix&, float*, int, float*);
+    void mix(const Mix&, float*, int, float*, const float* add = nullptr);
+    void gather_row(int32_t, const float*, float*);
+    bool prepared_ = false;
     void ple(int);
 };
 } // namespace strata::poly

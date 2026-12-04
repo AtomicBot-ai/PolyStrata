@@ -15,6 +15,15 @@ enum class Q4Op : int {
     ScoreKeys = 10,
     SumValues = 11,
     JoinDraft = 12,
+    PartialValues = 13,
+    MergeValues = 14,
+    DenseQ8 = 15,
+    CompactPools = 16,
+    HcDown = 17,
+    HcUp = 18,
+    ExpertGate = 19,
+    ExpertDown = 20,
+    HcNorm = 21,
 };
 struct Q4Args {
     const void* p[6];
@@ -27,7 +36,17 @@ struct Q4Args {
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/launch.hpp"
 namespace strata::poly {
-inline void q4_run(void* stream, unsigned groups, Q4Args a) {
+struct Q4SharedArgs {
+    const void* p[8];
+    float limit;
+};
+struct Q4GdnArgs {
+    const void* p[10];
+};
+
+template <class Args>
+inline void q4_dispatch(void* stream, unsigned groups, Args a, const char* name, unsigned threads, bool expert = false,
+                        const gpu::metal::Access* modes = nullptr, const size_t* sizes = nullptr) {
     for (auto& p : a.p)
         if (p) {
             void* mapped = nullptr;
@@ -38,13 +57,54 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         }
     static const auto source = metal_detail::read_source(STRATA_POLY_Q4_SOURCE);
     std::string error;
-    auto* pipeline = gpu::metal::pipeline("poly_qwen4", source.c_str(), "q4_op", error);
+    auto* pipeline = gpu::metal::pipeline("poly_qwen4", source.c_str(), name, error);
     if (!pipeline)
         throw std::runtime_error(error);
-    auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipeline, &a, sizeof(a), {groups, 1, 1},
-                                   {256, 1, 1}, 0, {a.p, 6, true});
+    auto rc =
+        gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipeline, &a, sizeof(a), {groups, 1, 1}, {threads, 1, 1},
+                             0, {a.p, sizeof(a.p) / sizeof(a.p[0]), true, expert ? a.p[0] : nullptr, modes, sizes});
     if (rc != gpu::kSuccess)
         throw std::runtime_error(gpu::error_string(rc));
+}
+
+inline void q4_run(void* stream, unsigned groups, Q4Args a) {
+    const char* name = "q4_op";
+    switch (a.op) {
+    case Q4Op::DenseQ8: {
+        // Independent projections share an input. Give Metal exact ranges so
+        // it can schedule them together, as Window::layer does.
+        using A = gpu::metal::Access;
+        const A modes[6] = {A::R, A::R, A::W};
+        const size_t sizes[6] = {size_t(a.pos) * (a.stride / 32) * 34, size_t(a.n) * a.stride * 4,
+                                 size_t(a.n) * a.pos * 4};
+        return q4_dispatch(stream, groups, a, "q4_dense_q8", 128, false, modes, sizes);
+    }
+    case Q4Op::ExpertGate:
+        return q4_dispatch(stream, groups, a, a.pos ? "q4_gate_5" : "q4_gate_4", 128, true);
+    case Q4Op::ExpertDown:
+        return q4_dispatch(stream, groups, a, a.pos ? "q4_down_6" : "q4_down_5", 128, true);
+    case Q4Op::HcNorm:
+        name = "q4_hc_norm";
+        break;
+    case Q4Op::HcDown:
+        name = "q4_hc_down";
+        break;
+    case Q4Op::HcUp:
+        name = "q4_hc_up";
+        break;
+    case Q4Op::CompactPools:
+        name = "q4_select";
+        break;
+    case Q4Op::PartialValues:
+        name = "q4_partial";
+        break;
+    case Q4Op::MergeValues:
+        name = "q4_merge";
+        break;
+    default:
+        break;
+    }
+    q4_dispatch(stream, groups, a, name, 256);
 }
 } // namespace strata::poly
 #else

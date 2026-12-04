@@ -1,0 +1,5 @@
+model,engine,input,output,load_s,ttft_s,prefill_tps,decode_tps,total_s,peak_rss_gib,free_pct_min,swap_start_mib,swap_end_mib,accepted,offered,tokens_per_step
+Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf,poly,43,128,30.343,0.23,203.118,89.572,1.649,21.86,34,8908.0,8908.0,0,0,
+Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf,poly,256,512,30.343,0.449,595.626,89.371,6.166,21.86,35,8908.0,8908.0,0,0,
+Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf,poly,2048,256,30.343,1.888,1095.129,84.684,4.91,21.96,34,8908.0,8908.0,0,0,
+Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf,poly,8192,256,30.343,13.07,627.658,83.396,16.125,22.24,35,8908.0,8908.0,0,0,
