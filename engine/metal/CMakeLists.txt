@@ -274,14 +274,15 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
-  add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/qwen35.cpp
+  add_executable(strata-poly ${S}/poly/qwen4.cpp ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/qwen35.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
     ${S}/spec/suffix_drafter.cpp)
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_quant)
-  target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly")
+  target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4
+    STRATA_POLY_Q4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal" STRATA_VERSION="0.1.63-metal-poly")
   set_source_files_properties(${S}/poly/norm_q8_test.cu PROPERTIES LANGUAGE CXX)
   add_executable(poly_norm_q8_metal_test ${S}/poly/norm_q8_test.cu)
   target_link_libraries(poly_norm_q8_metal_test PRIVATE strata_poly_metal_kernels)

@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-struct Args { device float* p[10]; ulong stride; int dim,heads,keys,rows; float eps; uint snaps; };
+struct Args { device float* p[10]; ulong stride; int dim,heads,keys,rows; float eps; uint snaps; int sigmoid_gate; };
 inline float warp_sum(float v) { for(uint k=16;k;k>>=1) v+=simd_shuffle_xor(v,k);return v; }
 kernel void poly_gdn_norm(constant Args& a [[buffer(0)]],uint head [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     ulong row_n=ulong(2*a.keys+a.heads)*a.dim;
@@ -114,5 +114,5 @@ kernel void poly_gdn_out(constant Args& a [[buffer(0)]],uint head [[threadgroup_
     ulong base=ulong(head)*a.dim;float ss=0;
     for(int i=lane;i<a.dim;i+=32) {float v=a.p[8][base+i];ss+=v*v;}
     float inv=rsqrt(warp_sum(ss)/a.dim+a.eps);
-    for(int i=lane;i<a.dim;i+=32) {float z=a.p[6][base+i];a.p[8][base+i]*=inv*a.p[7][i]*(z/(1.0f+exp(-z)));}
+    for(int i=lane;i<a.dim;i+=32) {float z=a.p[6][base+i];a.p[8][base+i]*=inv*a.p[7][i]*((a.sigmoid_gate ? 1.0f : z)/(1.0f+exp(-z)));}
 }

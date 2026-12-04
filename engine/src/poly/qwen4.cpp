@@ -1,0 +1,165 @@
+#include "qwen4.hpp"
+#include "runtime.hpp"
+#include "qwen4_ops.hpp"
+#include "strata/artifact/dequant.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include <cstring>
+#include <cmath>
+
+namespace strata::poly {
+namespace {
+constexpr int E = 2048, H = 4 * E;
+constexpr size_t history = 9 * H + 2; // convolution and two previous token IDs
+}
+
+void Qwen4::load_geometry() {
+    Qwen35::load_geometry();
+    if (n_layer_ != 40 || n_embd_ != E || n_vocab_ != 248320 || n_expert_ != 256 || n_used_ != 8 ||
+        n_ff_exp_ != 512 || n_ff_shexp_ != 512 || head_dim_ != 256 || n_head_ != 16 || n_kv_ != 2 ||
+        n_rot_ != 64 || s_dim_ != 128 || k_heads_ != 16 || v_heads_ != 32 || rms_eps_ != 1.e-6f ||
+        shape_i("hyper_connection.count") != 4 || shape_i("hyper_connection.low_rank") != 256 ||
+        shape_i("ple.conv_kernel") != 4 || shape_i("ple.ngram_size") != 3 ||
+        shape_i("ple.eos_token_id") != 248044 || shape_i("attention.indexer.top_k") != 2048)
+        throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
+    if (opt_.max_context > 2048) throw std::runtime_error("Qwen4 sparse attention requires a QSA index beyond 2048 tokens");
+    auto read = [&](const char* key, auto& out) {
+        const auto* v = meta_in(*gg_, key);
+        if (!v || v->items.size() != std::size(out)) throw std::runtime_error(std::string("bad ") + key);
+        for (size_t i=0; i<std::size(out); ++i) out[i] = v->items[i].u;
+    };
+    read("ple.layer_multipliers", mult_);
+    read("ple.head_vocab_sizes", vocab_);
+    read("ple.head_offsets", offset_);
+    const auto* t = gg_->find("per_layer_token_embd.weight");
+    if (!t || t->shape.size()!=2 || t->shape[0]!=128) throw std::runtime_error("invalid Qwen4 PLE table");
+    for (int i=0;i<16;++i)
+        if (!vocab_[i] || offset_[i]>=t->shape[1] || vocab_[i]>t->shape[1]-offset_[i])
+            throw std::runtime_error("Qwen4 PLE head outside table");
+    const std::string type = t->type_name();
+    if (type=="IQ4_NL") decode_=dequantize_iq4_nl;
+    else if (type=="Q4_0") decode_=dequantize_q4_0;
+    else if (type=="Q4_1") decode_=dequantize_q4_1;
+    else if (type=="Q5_0") decode_=dequantize_q5_0;
+    else if (type=="Q5_1") decode_=dequantize_q5_1;
+    else if (type=="Q8_0") decode_=dequantize_q8_0;
+    else throw std::runtime_error("unsupported Qwen4 PLE type " + type);
+    row_bytes_=gg_->payload(*t)/t->shape[1];
+    table_=gg_->data(*t);
+}
+
+void Qwen4::begin_pass() {
+    Qwen35::begin_pass();
+    mixes_.resize(layers_.size());
+}
+
+void Qwen4::load_layer(int il) {
+    Qwen35::load_layer(il);
+    if (blocks_[il].gdn != (il%4!=3 && il<40)) throw std::runtime_error("unexpected Qwen4 recurrent layer");
+    layers_[il].fixed=false;
+    auto get=[&](std::string name,int in,int out=1,Want type=kF32) {
+        name+=".weight";
+        return upload(gg_->find(name),name,in,out,type);
+    };
+    auto load=[&](Mix& m, const std::string& prefix, bool inject) {
+        m.norm=get(prefix+"norm",H);
+        m.down=get(prefix+"down",H,256,kAnyMat);
+        m.up=get(prefix+"up",256,H,kAnyMat);
+        if (inject) m.inject=get(prefix+"inject",H,4,kAnyMat);
+    };
+    load(mixes_[il].attention,blk(il,"hc_attn_"),true);
+    load(mixes_[il].ffn,blk(il,"hc_ffn_"),true);
+    if (il==0) load(head_,"output_hc_",false);
+    if (il==1) {
+        key_=get("blk.1.ple_key",E,H,kAnyMat);
+        value_=get("blk.1.ple_value",E,E,kAnyMat);
+        kn_=get("blk.1.ple_norm_key",H);
+        qn_=get("blk.1.ple_norm_query",H);
+        cn_=get("blk.1.ple_norm_conv",H);
+        conv_=get("blk.1.ple_conv1d",4,H);
+    }
+}
+
+void Qwen4::assign_scratch() {
+    Qwen35::assign_scratch();
+    const size_t n=buf_rows_;
+    norm_=fbuf(n*H); gate_=fbuf(n*H); low_=fbuf(n*256); inject_=fbuf(n*4);
+    emb_=fbuf(n*E); value_buf_=fbuf(n*E); gated_=fbuf(n*H);
+}
+
+size_t Qwen4::recurrent_floats() const { return Qwen35::recurrent_floats()+history; }
+
+void Qwen4::save_layer(int il,int64_t pos,uint8_t* dst) {
+    Qwen35::save_layer(il,pos,dst);
+    if (il!=1) return;
+    const size_t off=Qwen35::recurrent_floats();
+    ck(cudaMemcpyAsync(dst+off*sizeof(float),state_+off,history*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),"save PLE");
+}
+
+void Qwen4::mix(const Mix& m,float* r,int n,float* out) {
+    q4_run(st_,4*n,{{r,fp(m.norm),norm_},0,n});
+    lin(m.down,norm_,low_,n);
+    if (m.inject.p) lin(m.inject,norm_,inject_,n);
+    q4_run(st_,n,{{low_},1,n});
+    lin(m.up,low_,gate_,n);
+    q4_run(st_,n,{{norm_,gate_,out},2,n});
+}
+
+void Qwen4::ple(int n) {
+    const size_t off=Qwen35::recurrent_floats();
+    float* past=state_+off;
+    float* ids=past+9*H;
+    float prev[2]={248044,248044};
+    if (pos_) {
+        ck(cudaMemcpyAsync(prev,ids,sizeof(prev),cudaMemcpyDeviceToHost,cs(st_)),"PLE history");
+        ck(cudaStreamSynchronize(cs(st_)),"PLE history");
+    }
+    host_.resize(size_t(n)*(E+2));
+    float* tail=host_.data()+size_t(n)*E;
+    for (int i=0;i<n;++i) {
+        uint64_t hash=uint64_t(tok_[i])*mult_[0];
+        bool cut=false;
+        for (int k=1;k<=2;++k) {
+            cut=cut || prev[2-k]==248044;
+            hash^=uint64_t(cut ? 248044 : prev[2-k])*mult_[k];
+            for (int h=(k-1)*8;h<k*8;++h) {
+                const auto* row=table_+(offset_[h]+hash%vocab_[h])*row_bytes_;
+                for (int j=0;j<4;++j) decode_(row+j*row_bytes_/4,host_.data()+i*E+h*128+j*32);
+            }
+        }
+        tail[2*i]=prev[0]=prev[1];
+        tail[2*i+1]=prev[1]=float(tok_[i]);
+    }
+    ck(cudaMemcpyAsync(emb_,host_.data(),size_t(n)*E*sizeof(float),cudaMemcpyHostToDevice,cs(st_)),"PLE rows");
+    lin(key_,emb_,gate_,n);
+    lin(value_,emb_,value_buf_,n);
+    q4_run(st_,4*n,{{gate_,fp(kn_),gate_},0,n});
+    q4_run(st_,4*n,{{r_,fp(qn_),norm_},0,n});
+    q4_run(st_,4*n,{{gate_,norm_,gated_,value_buf_},4,n});
+    q4_run(st_,4*n,{{gated_,fp(cn_),norm_},0,n});
+    int start=0, snap=0;
+    for (int i=0;i<n;++i) {
+        bool keep=i<32 && (snap_bits_ & (1u<<i));
+        if (!keep && i!=n-1) continue;
+        q4_run(st_,32,{{r_+start*H,norm_+start*H,gated_+start*H,fp(conv_),past},5,i+1-start});
+        ck(cudaMemcpyAsync(ids,tail+2*i,2*sizeof(float),cudaMemcpyHostToDevice,cs(st_)),"PLE token IDs");
+        if (keep) ck(cudaMemcpyAsync(snap_at_ + rec_n_ * (snap++) + off,past,history*sizeof(float),cudaMemcpyDeviceToDevice,cs(st_)),"snapshot PLE");
+        start=i+1;
+    }
+}
+
+void Qwen4::layer_head(Layer& l,int il,int n) {
+    if (il==1) ple(n);
+    mix(mixes_[il].attention,r_,n,xn_);
+    kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
+    auto& b=blocks_[il];
+    if (b.gdn) gdn(b,n);
+    else attn(b,il,pos_,n);
+    q4_run(st_,4*n,{{r_,inject_,ao_},3,n});
+    mix(mixes_[il].ffn,r_,n,xn_);
+    kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
+    if (!batched(l,n)) moe_router(l,n);
+}
+
+void Qwen4::layer_tail(Layer&,int,int n) { q4_run(st_,4*n,{{r_,inject_,fo_},3,n}); }
+void Qwen4::output_rows(int first,int n,float* h) { mix(head_,r_+size_t(first)*H,n,h); }
+}

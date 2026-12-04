@@ -17,6 +17,9 @@
 #endif
 #include "mmq.hpp"
 #include "qwen35.hpp"
+#ifdef STRATA_POLY_QWEN4
+#include "qwen4.hpp"
+#endif
 #include "runtime.hpp"
 #include "split_plan.hpp"
 #include "strata/poly/cold_budget.hpp"
@@ -2483,6 +2486,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error("--attn-requant takes q4_0, q5_0, q5_k, q6_k or iq4_nl");
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
+#ifdef STRATA_POLY_QWEN4
+        if (name == "qwen4exp") return std::make_unique<Qwen4>();
+#endif
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
@@ -4103,7 +4109,7 @@ void Engine::load(const Options& o) {
             if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
                 for (const char* other : a->other)
                     if (other && !norm) norm = gg_->find(other);
-            out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+            if (uses_output_norm()) out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,

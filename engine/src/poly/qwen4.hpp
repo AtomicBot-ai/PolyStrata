@@ -1,0 +1,37 @@
+#pragma once
+#include "qwen35.hpp"
+
+namespace strata::poly {
+class Qwen4 final : public Qwen35 {
+public:
+    bool sees() const override { return false; }
+private:
+    bool hyper_connections() const override { return true; }
+    bool uses_output_norm() const override { return false; }
+    int streams() const override { return 4; }
+    int widest() const override { return 8192; }
+    int guess_vocab() const override { return n_vocab_; }
+    void load_geometry() override;
+    void begin_pass() override;
+    void load_layer(int) override;
+    void assign_scratch() override;
+    void layer_head(Layer&, int, int) override;
+    void layer_tail(Layer&, int, int) override;
+    void output_rows(int, int, float*) override;
+    size_t recurrent_floats() const override;
+    void save_layer(int, int64_t, uint8_t*) override;
+    struct Mix { Dev norm, down, up, inject; };
+    struct Pair { Mix attention, ffn; };
+    std::vector<Pair> mixes_;
+    Mix head_;
+    Dev key_, value_, kn_, qn_, cn_, conv_;
+    const uint8_t* table_ = nullptr;
+    size_t row_bytes_ = 0;
+    void (*decode_)(const uint8_t*, float*) = nullptr;
+    uint64_t mult_[3], vocab_[16], offset_[16];
+    std::vector<float> host_;
+    float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
+    void mix(const Mix&, float*, int, float*);
+    void ple(int);
+};
+}

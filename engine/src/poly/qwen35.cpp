@@ -137,8 +137,10 @@ void Qwen35::load_layer(int il) {
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
 
-    L.attn_norm = f32("attn_norm.weight", n_embd_);
-    L.ffn_norm = f32("post_attention_norm.weight", n_embd_);
+    if (!hyper_connections()) {
+        L.attn_norm = f32("attn_norm.weight", n_embd_);
+        L.ffn_norm = f32("post_attention_norm.weight", n_embd_);
+    }
     B.gdn = tensor(il, "attn_qkv.weight") != nullptr;
     // the attention's launches read the position on the card when they are recorded; a streamed layer's are not
     // recorded (its copies from host RAM are issued from the host, in prefetch_layer() and attn_stream())
@@ -755,11 +757,11 @@ void Qwen35::gdn(Block& B, int n) {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
-        if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+        if (!(!hyper_connections() && gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
         gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
-                 rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+                 rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_, hyper_connections());
     }
     lin(B.wo, gated_, ao_, n);
 }

@@ -519,6 +519,7 @@ protected:
     /// A layer's weights, to VRAM (upload()) or as places in the mapped file (load_moe()).  load() runs the layers
     /// through twice: begin_pass() is called before each.
     virtual void load_layer(int il) = 0;
+    virtual bool uses_output_norm() const { return true; }
     virtual void begin_pass() {}
     /// Throws when the draft block is not one the architecture runs.
     virtual void check_draft_block() {}

@@ -12,7 +12,7 @@
 
 namespace strata::poly {
 
-class Qwen35 final : public Engine {
+class Qwen35 : public Engine {
 public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
@@ -55,7 +55,8 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
 
-private:
+protected:
+    virtual bool hyper_connections() const { return false; }
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
     struct Block {
         bool gdn = false;   ///< the gated delta net; else attention over the cache

@@ -5,12 +5,12 @@
 namespace strata::poly {
 void gdn_step(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
               const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
-              float* snap,size_t stride,unsigned snaps) {
+              float* snap,size_t stride,unsigned snaps,bool sigmoid_gate) {
     if(dim<=0 || dim>256 || dim%32 || keys<=0 || heads%keys) throw std::invalid_argument("Metal GDN shape");
     if(rows<=0) return;
-    struct Args { const void* p[10]; uint64_t stride; int dim,heads,keys,rows; float eps; unsigned snaps; }
-        args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap},stride,dim,heads,keys,rows,eps,snaps};
-    static_assert(sizeof(Args)==112);
+    struct Args { const void* p[10]; uint64_t stride; int dim,heads,keys,rows; float eps; unsigned snaps; int sigmoid_gate; }
+        args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap},stride,dim,heads,keys,rows,eps,snaps,sigmoid_gate};
+    static_assert(sizeof(Args)==120);
     static const auto source=metal_detail::read_source(STRATA_POLY_RECURRENT_SOURCE);
     static const std::string dev_name=[] {
         gpu::DeviceProp prop{};
