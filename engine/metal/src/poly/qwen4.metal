@@ -165,6 +165,11 @@ ENTRY {
             dot+=a.x[head*256+j]*float(keys[cell*512+(head%16)/8*256+j]);
         dot=WARP_SUM(dot);
         if (!lane) a.w[head*a.stride+cell]=live ? dot/16.f : -INFINITY;
+    } else if (a.op==12) {
+        for (unsigned j=i;j<2048;j+=256) {
+            a.z[b*4096+j]=a.x[t*2048+j];
+            a.z[b*4096+2048+j]=a.y[base+j];
+        }
     } else if (a.op==11) {
         unsigned count=a.pos+b/16+1;
         PTR float* scores=a.x+b*a.stride;

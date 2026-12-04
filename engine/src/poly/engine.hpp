@@ -123,6 +123,8 @@ struct Options {
 #endif
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
+    std::string ple_io = "auto";
+    bool qwen4_mtp = false;
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
@@ -765,8 +767,11 @@ protected:
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
+    virtual int draft_width() const { return n_embd_; }
+    virtual float* draft_output() { return hn_ + n_embd_; }
+    void draft_embeddings(const int32_t*, int64_t, int);
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
-    void draft_rows(const int32_t* tokens, int first, int n);
+    virtual void draft_rows(const int32_t* tokens, int first, int n);
     /// A window's guesses after `token` into h_block_ (block_n_ of them): the model's own layers over a block of
     /// block_mask() rows, or the family's drafter (own_blocks()).
     virtual void guess_block(int32_t token);

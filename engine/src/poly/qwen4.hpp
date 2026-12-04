@@ -4,6 +4,7 @@
 namespace strata::poly {
 class Qwen4 final : public Qwen35 {
 public:
+    ~Qwen4() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t, int64_t, uint8_t*) override;
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override;
@@ -31,9 +32,17 @@ private:
     struct Mix { Dev norm, down, up, inject; };
     struct Pair { Mix attention, ffn; };
     std::vector<Pair> mixes_;
-    Mix head_;
+    Mix head_, draft_head_;
+    int draft_width() const override { return 8192; }
+    float* draft_output() override { return xn_; }
+    void load_drafter() override;
+    void draft_rows(const int32_t*,int,int) override;
+    void draft_step(int32_t,int) override;
+    void project_draft(const int32_t*,int,int);
+    float* joined_=nullptr;
     Dev key_, value_, kn_, qn_, cn_, conv_;
     const uint8_t* table_ = nullptr;
+    std::vector<std::pair<void*, uint64_t>> locked_;
     size_t row_bytes_ = 0;
     void (*decode_)(const uint8_t*, float*) = nullptr;
     uint64_t mult_[3], vocab_[16], offset_[16];

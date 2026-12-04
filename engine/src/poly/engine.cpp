@@ -3945,7 +3945,7 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model);
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.qwen4_mtp);
     const auto is_safetensors = [](const std::string& p) {
         return p.size() >= 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0;
     };
@@ -4583,8 +4583,8 @@ void Engine::alloc() {
     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
-    state_n_ = rec_n_ + (draft_ ? (size_t) n_embd_ : 0);
-    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * n_embd_ : 0);
+    state_n_ = rec_n_ + (draft_ ? (size_t) draft_width() : 0);
+    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * draft_width() : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_) {
         hn_ = state_ + rec_n_;
@@ -5059,7 +5059,7 @@ std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
 // next one with.  It lies behind the layers' state.
 void Engine::save_last(uint8_t* dst) {
     if (!draft_) return;
-    ck(cudaMemcpyAsync(dst + rec_n_ * sizeof(float), hn_, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost,
+    ck(cudaMemcpyAsync(dst + rec_n_ * sizeof(float), hn_, (size_t) draft_width() * sizeof(float), cudaMemcpyDeviceToHost,
                        cs(st_)),
        "save state");
 }
@@ -10231,7 +10231,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const int m = draft_ ? n : 1;
-        float* h = draft_ ? hn_ + n_embd_ : xn_;
+        float* h = draft_ ? draft_output() : xn_;
         const auto tail = [&] {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
@@ -10282,7 +10282,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
         stats_.tokens += n;
         return;
     }
-    float* const h = draft_ ? hn_ + n_embd_ : xn_;
+    float* const h = draft_ ? draft_output() : xn_;
     output_rows(0, n, h);
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
     for (int off = 0; off < n; off += slice_cap) {
@@ -10629,7 +10629,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         if (il < n_layer_) {
                             layer(il, call.m);
                         } else {
-                            output_rows(0, call.m, hn_ + n_embd_);
+                            output_rows(0, call.m, draft_output());
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
                             ++read_draft_calls_;
                         }
@@ -10912,7 +10912,7 @@ void Engine::window(const int32_t* tokens, int t) {
         return;
     }
     picks_ = picks;
-    float* h = draft_ ? hn_ + n_embd_ : xn_;
+    float* h = draft_ ? draft_output() : xn_;
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
@@ -10993,7 +10993,7 @@ void Engine::keep(int n) {
 //
 // h_r_ is written once the card has read the last copy out of it (ev_hr_): read()'s draft turn calls this for one
 // call after another without waiting for the card in between.
-float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, int n) {
+void Engine::draft_embeddings(const int32_t* tokens, int64_t row, int n) {
     const size_t e = (size_t) n_embd_, rows = (size_t) n;
     // read()'s draft turn calls this for one call after another without waiting for the card: the copy of the call
     // before may still be reading h_r_, so the host waits for it before writing the next call's rows
@@ -11018,6 +11018,11 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(cur_, h_r_, rows * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
     ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+}
+
+float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, int n) {
+    const size_t e = (size_t) n_embd_, rows = (size_t) n;
+    draft_embeddings(tokens, row, n);
     rms_norm(cur_, fp(d_enorm_), r_, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     rms_norm(h, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * rows * e;
