@@ -136,12 +136,18 @@ def refresh(folder):
     write_json(manifest, data)
 
 
+def release_channel(tag, version):
+    prefix = rf"atomic-v{re.escape(version)}-"
+    if re.fullmatch(prefix + r"r[1-9][0-9]*", tag):
+        return "stable"
+    if re.fullmatch(prefix + r"pre\.[1-9][0-9]*", tag):
+        return "prerelease"
+    raise ValueError(f"Expected a stable or prerelease tag for engine {version}")
+
+
 def index(folder, tag, revision):
     version = project_version(engine.REPO / "engine")
-    require(
-        re.fullmatch(rf"atomic-v{re.escape(version)}-r[1-9][0-9]*", tag),
-        "Tag must match engine version",
-    )
+    release_channel(tag, version)
     records = []
     for target in sorted(TARGETS):
         stem = f"polystrata-{version}-{target}"
@@ -177,6 +183,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version")
+    commands.add_parser("channel").add_argument("tag")
     for name in ("pack", "verify", "refresh", "index"):
         sub = commands.add_parser(name)
         sub.add_argument("folder", type=Path)
@@ -192,6 +199,8 @@ def main():
     command = args.pop("command")
     if command == "version":
         print(project_version(engine.REPO / "engine"))
+    elif command == "channel":
+        print(release_channel(args["tag"], project_version(engine.REPO / "engine")))
     else:
         {"pack": pack, "verify": verify, "refresh": refresh, "index": index}[command](
             **args
