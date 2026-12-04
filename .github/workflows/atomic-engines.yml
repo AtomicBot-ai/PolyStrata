@@ -1,8 +1,10 @@
 name: Atomic engine archives
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
+      - 'Makefile'
       - '.github/workflows/atomic-engines.yml'
       - '.github/scripts/*atomic*'
       - 'engine/**'

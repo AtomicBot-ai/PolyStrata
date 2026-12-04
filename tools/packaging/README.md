@@ -114,3 +114,8 @@ Download `manifest.json` from the GitHub Release to select a target and find its
 executable paths, byte length and SHA-256. `SHA256SUMS` covers the same final archives. Each archive unpacks directly into
 the engine directory. Development checks build and inspect packages without loading models. Real inference on supported
 hardware is a separate pre-release check.
+
+From the repository root, `make build` queues all five unsigned archives from remote `main` and `make status` prints
+recent runs with their links. Both commands use your authenticated GitHub CLI. To publish signed archives, an administrator
+runs `make release REV=1` (or the next unused revision). This reads the engine version at the current remote main commit and
+creates its release tag. Reusing an existing revision fails without moving the tag.
