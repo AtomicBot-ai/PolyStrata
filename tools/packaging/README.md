@@ -103,9 +103,19 @@ and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contai
 Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.
 Model weights and Terminal are separate downloads.
 
-To release, a repository administrator tags a commit on `main` as `atomic-v<engine version>-r<N>`, using the project
-version in `engine/CMakeLists.txt` and a new positive revision. Example tag for engine 0.1.66 is `atomic-v0.1.66-r1`.
-Configure the `codesign` GitHub environment to accept only protected `atomic-v*` tags. It uses the existing Atomic
+Run `make build` to queue a **signed draft pre-release** from remote `main`. The Make target creates a protected
+`atomic-v<engine version>-pre.<UTC timestamp>` tag. Use `make build REV=N` to choose a positive numeric revision.
+For a stable release, `make release REV=N` creates a protected `atomic-v<engine version>-r<N>` tag.
+Each tag pins one commit. Reusing an existing tag fails. To retry the same draft, rerun its workflow in Actions.
+Only repository administrators can create these tags under this fork's release rules.
+
+Both channels create a draft before signing. Once all five archives are ready, the workflow uploads them with
+`manifest.json` and `SHA256SUMS` and verifies the uploaded archives. Check that the **attach-assets** job passed
+before clicking **Publish release** in GitHub Releases. Preview drafts have the **Pre-release** flag. Stable drafts
+are ready to publish as regular releases.
+
+`make check-build` (or **Run workflow** on the `main` branch) queues unsigned Actions artifacts.
+`make status` lists recent engine runs. Configure `codesign` to accept only protected `atomic-v*` tags. It uses the existing Atomic
 `APPLE_CERTIFICATE` (base64 PKCS#12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_ID` and `APPLE_PASSWORD` secrets,
 and the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_KEY_VAULT` and `AZURE_CODESIGN_CERT` variables. Azure federates
 the repository's OIDC subject for this environment. Only tagged releases sign binaries and submit the Mac code to Apple's notary service.
@@ -114,11 +124,6 @@ Download `manifest.json` from the GitHub Release to select a target and find its
 executable paths, byte length and SHA-256. `SHA256SUMS` covers the same final archives. Each archive unpacks directly into
 the engine directory. Development checks build and inspect packages without loading models. Real inference on supported
 hardware is a separate pre-release check.
-
-From the repository root, `make build` queues all five unsigned archives from remote `main` and `make status` prints
-recent runs with their links. Both commands use your authenticated GitHub CLI. To publish signed archives, an administrator
-runs `make release REV=1` (or the next unused revision). This reads the engine version at the current remote main commit and
-creates its release tag. Reusing an existing revision fails without moving the tag.
 
 Atomic CI caches C and C++ compilation and, on NVIDIA targets, CUDA compilation for the engines and picture reader.
 Each platform, architecture and compiler toolchain has its own GitHub Actions cache. A new source commit can reuse

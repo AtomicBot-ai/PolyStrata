@@ -35,6 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -47,10 +48,34 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_PROTECTED" == true ]]
-            [[ "$GITHUB_REF_NAME" =~ ^atomic-v${version//./\\.}-r[1-9][0-9]*$ ]]
+            channel=$(python3 tools/packaging/atomic_release.py channel "$GITHUB_REF_NAME")
+            echo "channel=$channel" >> "$GITHUB_OUTPUT"
             git merge-base --is-ancestor HEAD origin/main
           fi
       - run: python3 tools/packaging/test_atomic_release.py
+
+  draft:
+    needs: source
+    if: github.repository == 'AtomicBot-ai/PolyStrata' && github.ref_type == 'tag' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.source.outputs.channel }}
+    steps:
+      - name: Create or resume the draft for this protected tag
+        shell: bash
+        run: |
+          prerelease=false
+          if [[ "$CHANNEL" == prerelease ]]; then prerelease=true; fi
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease="$prerelease" \
+              --title "PolyStrata engines $GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease |
+            jq -e --argjson pre "$prerelease" '.isDraft and .isPrerelease == $pre'
 
   metal:
     needs: source
@@ -167,8 +192,7 @@ jobs:
           if-no-files-found: error
 
   sign:
-    needs: [source, metal, windows, linux]
-    if: github.event_name == 'push' && github.repository == 'AtomicBot-ai/PolyStrata'
+    needs: [draft, metal, windows, linux]
     environment: codesign
     strategy:
       fail-fast: false
@@ -246,7 +270,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  publish:
+  attach-assets:
     needs: [linux, sign]
     runs-on: ubuntu-24.04
     permissions:
@@ -260,14 +284,11 @@ jobs:
           pattern: final-*
           merge-multiple: true
           path: dist
-      - name: Publish the complete verified release
+      - name: Attach and verify the complete draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 tools/packaging/atomic_release.py index dist "$GITHUB_REF_NAME" "$GITHUB_SHA"
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "PolyStrata engines $GITHUB_REF_NAME" --generate-notes
-          fi
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
           gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/manifest.json dist/SHA256SUMS --clobber
           gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/assets.json"
@@ -275,4 +296,4 @@ jobs:
             (([.artifacts[].filename] + ["SHA256SUMS","manifest.json"]) | sort) == ([$assets[0].assets[].name] | sort)
             and all(.artifacts[]; . as $a | any($assets[0].assets[]; .name == $a.filename and .digest == ("sha256:" + $a.sha256)))
           ' dist/manifest.json
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh release view "$GITHUB_REF_NAME" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

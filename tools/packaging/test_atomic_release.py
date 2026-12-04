@@ -90,6 +90,14 @@ class AtomicReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "component files"):
             release.verify(self.src, "linux-x86_64-cuda12")
 
+    def test_release_channel_matches_engine_version(self):
+        prefix = f"atomic-v{self.version}-"
+        self.assertEqual(release.release_channel(prefix + "r1", self.version), "stable")
+        self.assertEqual(release.release_channel(prefix + "pre.23", self.version), "prerelease")
+        for tag in (prefix + "pre.0", prefix + "pre.", prefix + "r1-pre.1", "atomic-v0.0.0-pre.1"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release.release_channel(tag, self.version)
+
     def test_refuse_incomplete_matrix(self):
         with self.assertRaises(FileNotFoundError):
             release.index(self.root, f"atomic-v{self.version}-r1", self.revision)
