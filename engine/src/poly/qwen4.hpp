@@ -26,7 +26,7 @@ class Qwen4 final : public Qwen35 {
     void clear_arch_graphs() override;
     bool metal_submit_after_layer(int) const override;
     bool resident_step(const Layer&, int) const;
-    bool metal_sum_in_tail(const Layer& l, int n) const override { return resident_step(l, n); }
+    bool sum_in_tail(const Layer& l, int n) const override { return resident_step(l, n); }
     void moe_shared(const Layer&, int, int) override;
     void reset_call() override { prepared_ = false; } // Discard an unused lookup after an interrupted call.
     float* metal_tail_ = nullptr;
@@ -34,7 +34,12 @@ class Qwen4 final : public Qwen35 {
     bool metal_decode_experts(const Layer&, int, int, const void* const*) override;
     bool metal_decode_product(const Dev&, const float*, float*, int) override;
 #else
-    void moe_shared(const Layer& l, int il, int n) override { shared_with_router(l, il, n, whole_rec_); }
+    // Only a whole pass runs the shared, routed and residual work together.
+    // CPU misses must be added to fo_ before the residual update.
+    bool sum_in_tail(const Layer&, int n) const override { return whole_rec_ && !bell_ && n <= 2; }
+    void moe_shared(const Layer& l, int il, int n) override {
+        shared_with_router(l, il, n, whole_rec_, sum_in_tail(l, n));
+    }
 #endif
     void sparse_attention(int, int, int, bool store_only = false);
     struct Index {
@@ -105,6 +110,13 @@ class Qwen4 final : public Qwen35 {
     void gather_row(int32_t, const float*, float*);
     bool replay_head(int il, int n) const override;
     int head_key(int il, int n) const override;
+    bool group_pairs_ = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float* history_ = nullptr;
+    bool staged_ = false;
+    void reset_call() override { staged_ = false; } // Layer-major reads bypass begin_eval.
+    void begin_eval() override;
+#endif
     int sparse_batch_ = 0;
     int *pages_ = nullptr, *cells_ = nullptr, *steps_ = nullptr;
     bool cuda_attention_ = false, cuda_mix_ = false, expand_mix_ = false;

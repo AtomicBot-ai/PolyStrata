@@ -1580,14 +1580,14 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
     shared_with_router(L, il, n, false);
 }
 
-void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route) {
+void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
     const Dev& gate = blocks_[(size_t) il].sh_gate_inp;
     if (route) lin_pair(L.gate_inp, gate, xn_, rl_, sg_, n, xq_);
     else lin(gate, xn_, sg_, n);
-    mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+    if (!defer_gate) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 }
 
 // The draft block is one more attention layer.

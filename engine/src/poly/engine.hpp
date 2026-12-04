@@ -128,6 +128,7 @@ struct Options {
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
     bool qwen4_mtp = false;
+    bool cli_kernel_defaults = false; // Only the single-model executable may set process-wide kernel flags.
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
@@ -573,6 +574,7 @@ protected:
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
     virtual void reset_call() {}
+    virtual void begin_eval();
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
     /// The routed experts' sum (fo_) into the layer's output.
@@ -803,6 +805,7 @@ protected:
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void wait_decode(const char* stage, bool poll);
+    virtual bool sum_in_tail(const Layer&, int) const { return false; }
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
@@ -810,7 +813,6 @@ protected:
     bool metal_poll_decode_ = false;
     virtual void metal_prepare_tokens(const int32_t*, int) {}
     virtual bool metal_submit_after_layer(int) const { return false; }
-    virtual bool metal_sum_in_tail(const Layer&, int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }
     virtual bool metal_decode_product(const Dev&, const float*, float*, int) { return false; }
 #endif

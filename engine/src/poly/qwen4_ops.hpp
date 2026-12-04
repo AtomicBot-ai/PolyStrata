@@ -131,6 +131,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 namespace strata::poly {
 void q4_run(void* stream, unsigned groups, Q4Args a);
 #if !defined(STRATA_USE_HIP)
+void q4_combine(void* stream, const float* experts, const float* weights, const float* shared,
+                const float* gate, const float* inject, float* residual, int n);
 void q4_pages(void* stream, int* pages, int n);
 void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
               int* ids, int* steps);

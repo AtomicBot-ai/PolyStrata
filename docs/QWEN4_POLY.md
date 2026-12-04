@@ -128,16 +128,49 @@ generation used CPU experts too. Restoring the reserve brought back all
 
 See [the MSI results](qwen4-msi.csv) for the RTX 5090 Laptop (24 GiB VRAM,
 32 GiB system RAM, Windows). These switches apply only to Qwen4 in strata-poly.
-The q4_lite CUDA build detects a Q5_K stream mixer in layer zero, as in
-AtomicChat IQ2_XS. It defaults to BF16 expansion, graph replay and attention
-replay for that layout. The extra dense memory can leave fewer expert slots
-on smaller GPUs. Set `STRATA_POLY_QWEN4_CUDA_MIX=1` to keep the smaller packed
-weights with replay, or set all three switches to 0 for the original path.
-Other layouts, including IQ3_S and Compact, default to all three switches off.
-MTP still needs explicit selection. Set overrides before starting the engine.
+The CUDA engine checks the first layer's stream mixer. Compatible Q8_0
+and Q5_K layouts use graph replay, attention replay, fused projections and
+grouped verification by default. Q8 stays packed. Q5_K expands to BF16 and
+Poly charges the extra memory before sizing the expert cache. Set
+`STRATA_POLY_QWEN4_CUDA_MIX=1` to keep Q5_K packed on smaller cards.
+MTP itself still requires `--qwen4-mtp --window 2 --lookup 0`.
+
+Set overrides before launch. The Qwen4 CUDA switches accept 0 to disable them.
+On sm_120 the single-model executable also defaults `STRATA_Q80_ROWS1=1`
+and `STRATA_EXP_MODE=8` for these layouts. Library callers control those
+two process-wide settings themselves.
+
+CUDA reads the two PLE history IDs during the existing input wait. The
+saved recurrent state remains authoritative after rollback. Prompt segments
+of nine or more rows compute the convolution in parallel before saving the
+next history. Sparse attention shares index keys across four queries and keeps
+the original stable selection rule, live KV pages and scratch budget.
+
+For one or two rows the Qwen4 GDN path combines convolution, normalization
+and gate preparation in one launch. Smaller thread blocks distribute the
+state update across more GPU cores. Verification still saves the first row
+in Poly's rollback buffers. Longer batches and other snapshot masks use the
+general recurrence.
+
+When a whole CUDA pass runs without CPU expert misses, the layer combines
+the shared gate, weighted expert sum and residual update in one launch.
+The hybrid path adds the CPU contribution before updating the residual.
+Both paths read the current expert slots.
+
+For resident greedy CUDA verification with a two-token window and no lookup
+candidate, the CLI checks a computed draft even when its confidence is low.
+The main model still decides whether to accept it. This avoids paying for a
+draft and then recording a separate single-token pass. The usual confidence
+policy applies when some experts leave VRAM.
+
+In a CUDA `q4_lite` build, the optional `poly_qwen4_cells_test` target checks
+parallel PLE against serial CUDA and compares sparse selection with a stable
+CPU sort, including tied scores and live positions. The optional
+`poly_qwen4_gdn_test` compares one and two rows with the general CUDA path
+and checks that rejecting the second token restores the single-row state.
 
 * `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` enables the original replay experiment below.
-* Add `STRATA_POLY_QWEN4_CUDA_ATTN=1` to replay attention while the query sees
+* Use `STRATA_POLY_QWEN4_CUDA_ATTN=1` to replay attention while the query sees
   every completed group. The index kernels read the live position on the GPU
   and keep building summaries. Compatible CUDA builds continue replay beyond
   position 2052. Set `STRATA_POLY_QWEN4_CUDA_SPARSE=0` for the old fallback. Host PLE and ring KV attention stay outside replay.
@@ -154,37 +187,19 @@ MTP still needs explicit selection. Set overrides before starting the engine.
   78.49 to 103.84 ms. The ninth output token changed. Use `--compare bf16`
   to measure this option against the original replay.
 
-For single-token CUDA decode without MTP, the experimental `pass+fusion` rows
-use these settings together. IQ2 keeps its BF16 expansion. IQ3 and Compact
-keep their Q8 mixers in the original format.
-
-```powershell
-$env:STRATA_POLY_QWEN4_CUDA_GRAPHS = "1"
-$env:STRATA_POLY_QWEN4_CUDA_ATTN = "1"
-$env:STRATA_POLY_QWEN4_CUDA_MIX = "bf16"
-$env:STRATA_POLY_QWEN4_CUDA_PASS = "1"
-$env:STRATA_POLY_QWEN4_CUDA_QFUSE = "1"
-```
-
-Use `--no-draft --window 1 --lookup 0` with the native engine. PASS prepares
+For single-token CUDA decode, PASS and QFUSE correspond to the historical
+`pass+fusion` rows. Use `--no-draft --window 1 --lookup 0` with the native engine. PASS prepares
 the layer 1 embedding from the saved token history before launching the layers.
 This lets one CUDA graph run the layers with GPU routing and a paired router
 and shared gate projection. It reads Poly's live expert slots. When some experts
 are on the CPU, Poly can signal the host from the GPU for missing experts.
 Set `STRATA_POLY_BELL=0` to disable this option. When sparse replay is unavailable or a snapshot is needed, Poly uses its layer path. QFUSE lets
 the stream mixer write the quantized input for the following products directly.
-PASS and QFUSE default off and are ignored with embedded drafting.
+Set `STRATA_POLY_QWEN4_CUDA_PASS=0` to disable single-token pass replay or
+`STRATA_POLY_QWEN4_CUDA_QFUSE=0` to disable fused quantization.
 
-For the experimental CUDA MTP path (`paired`), keep GRAPHS, ATTN and MIX as
-above. Set the following before starting with `--qwen4-mtp --window 2 --lookup 0`.
-The second switch selects Strata's Blackwell layout for compatible Q8 products.
-
-```powershell
-$env:STRATA_POLY_QWEN4_CUDA_MTP = "1"
-$env:STRATA_Q80_ROWS1 = "1"
-```
-
-The first switch defaults off. It enables replay of a verification pair with a
+With embedded drafting, `STRATA_POLY_QWEN4_CUDA_MTP` controls the path
+marked `paired`. It enables replay of a verification pair with a
 checkpoint after its first token, including the embedding history needed on
 rejection. Greedy verification can return the selected IDs from the GPU.
 Sampling, penalties and requests for logits keep the host path. Prompt and
@@ -194,14 +209,7 @@ draft router and can send verification misses to the CPU. Poly tracks draft
 timings separately for full and partial placement so a slow hybrid request
 does not suppress proposals once the cache grows back.
 
-For the opt-in CUDA path marked `grouped`, keep the paired settings and add
-the following on the RTX 5090 Laptop used here.
-
-```powershell
-$env:STRATA_POLY_QWEN4_CUDA_GROUP = "1"
-$env:STRATA_EXP_MODE = "8"
-```
-
+Set `STRATA_POLY_QWEN4_CUDA_GROUP=0` to disable the path marked `grouped`.
 Poly resolves the current slot addresses for each group of one or two rows.
 Compatible layers use Strata's native grouped products, including the draft
 layer when resident. Other layouts keep the existing products. Placement,
@@ -214,7 +222,7 @@ the outstanding cell and the next anchor, then runs the experts and output
 projection only for the anchor. Poly computes attention for both rows.
 Rejection, cache growth, partial placement and the sparse cutoff retain the
 separate commit and draft steps. Grouped products can change rounding and
-the resulting tokens. This option is off by default.
+the resulting tokens.
 
 The CSV uses the first 43-token example in `tools/bench/qwen4_metal.py`, greedy
 sampling and three 128-token replies after warmup. Each request read all 43 tokens.
@@ -334,10 +342,7 @@ of the original long-prompt reply. This checks those inputs only.
 
 ### Earlier CUDA replay measurements on Compact
 
-Set `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` before starting the engine to record and
-replay fixed recurrent layers on Compact. This is off by default for Compact. `--no-graphs`
-still disables it. Layer 1 reads token history on the host. It stays outside layer replay.
-Attention also stays outside replay unless the optional attention switch is on. Poly still places
+These earlier runs predate the CUDA defaults above. Poly still places
 experts, grows KV and resizes the cache during use.
 
 On Windows with AD-Q4_K_M-Compact, FP16 KV, mmap PLE and automatic expert placement,

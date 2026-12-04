@@ -4,16 +4,96 @@
 #include <cstring>
 namespace strata::poly::q4_device {
 #include "../../metal/src/poly/qwen4.metal"
+#if !defined(STRATA_USE_HIP)
+__global__ void ple_rows(Q4Args a) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned t = i / 8192, j = i % 8192;
+    // Match the serial CUDA recurrence: round the oldest tap first,
+    // then accumulate the current sample and the other two taps with FMA.
+    const float oldest = t < 9 ? a.u[i] : a.y[i - 9 * 8192];
+    float sum = __fmul_rn(a.w[j * 4], oldest);
+    sum = __fmaf_rn(a.w[j * 4 + 3], a.y[i], sum);
+    for (unsigned k = 1; k < 3; ++k) {
+        unsigned r = t + 3 * k;
+        float x = r < 9 ? a.u[r * 8192 + j] : a.y[(r - 9) * 8192 + j];
+        sum = __fmaf_rn(a.w[j * 4 + k], x, sum);
+    }
+    a.x[i] += a.z[i] + sum / (1.f + exp(-sum));
+}
+
+// Tile the index product like Strata's qsa_score_mm, directly on Poly's
+// interleaved summaries. Keep the four FP32 lane reductions and head order
+// of ScorePools: rounding a close score can change the selected KV rows.
+__global__ void score_tile(Q4Args a) {
+    unsigned b = blockIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (a.v) a.pos = int(*reinterpret_cast<const long long*>(a.v));
+    unsigned tiles = (a.stride + 7) / 8, first = (b / tiles) * 4, pool = (b % tiles) * 8 + sg;
+    unsigned end = min(first + 4, unsigned(a.n));
+    if (pool >= (a.pos + end - 1) / 4) return;
+    const float* summary = a.y + (4 * pool + 3) * 256 + 128;
+    float key[4];
+    for (unsigned j = 0; j < 4; ++j) key[j] = summary[lane + j * 32];
+    for (unsigned t = first; t < end; ++t) {
+        if (pool >= (a.pos + t) / 4) continue;
+        float score = 0;
+        for (unsigned h = 0; h < 4; ++h) {
+            float dot = 0;
+            for (unsigned j = 0; j < 4; ++j)
+                dot += a.x[t * 512 + h * 128 + lane + j * 32] * key[j];
+            score += fmaxf(warp_sum(dot), 0.f);
+        }
+        if (!lane) a.z[t * a.stride + pool] = score;
+    }
+}
+
+#endif
 }
 void strata::poly::q4_run(void* stream, unsigned groups, Q4Args a) {
     q4_device::Q4Args args;
     static_assert(sizeof(args) == sizeof(a));
     std::memcpy(&args, &a, sizeof(a));
+#if !defined(STRATA_USE_HIP)
+    auto st = static_cast<cudaStream_t>(stream);
+    if (a.op == Q4Op::PleConv && a.n >= 9) {
+        q4_device::ple_rows<<<32 * a.n, 256, 0, st>>>(args);
+        return;
+    }
+    if (a.op == Q4Op::ScorePools) {
+        q4_device::score_tile<<<((a.n + 3) / 4) * ((a.stride + 7) / 8), 256, 0, st>>>(args);
+        return;
+    }
+#endif
     q4_device::q4_op<<<groups, 256, 0, static_cast<cudaStream_t>(stream)>>>(args);
 }
 
 #if !defined(STRATA_USE_HIP)
 namespace strata::poly {
+// Match moe_sum, mul_sigmoid and Inject, including the rounding boundary
+// after scaling the shared expert. Only the residual survives this layer.
+static __global__ void combine(const float* experts, const float* weights, const float* shared,
+                               const float* gate, const float* inject, float* residual) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x, row = j / 2048, col = j % 2048;
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int e = row * 8 + k;
+        sum = __fmaf_rn(weights[e], experts[e * 2048 + col], sum);
+    }
+    sum += __fmul_rn(shared[j], 1.f / (1.f + expf(-gate[row])));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int h = row * 4 + k;
+        float scale = 2.f / (1.f + expf(-.25f * inject[h]));
+        float& r = residual[h * 2048 + col];
+        r = __fmaf_rn(scale, sum, r);
+    }
+}
+
+void q4_combine(void* stream, const float* experts, const float* weights, const float* shared,
+                const float* gate, const float* inject, float* residual, int n) {
+    combine<<<8 * n, 256, 0, static_cast<cudaStream_t>(stream)>>>(experts, weights, shared, gate, inject, residual);
+}
+
 // Two top-eight lists, each distinct. Put a shared expert's second
 // activation immediately after its first. Keep Poly's original output
 // indices and resolve addresses through the current slot table on device.

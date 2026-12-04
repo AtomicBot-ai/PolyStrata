@@ -7590,9 +7590,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (opt_.metal_optimize && n <= 2 && metal_decode_experts(L, il, n, table)) return true;
 #endif
     if (n > 2 || !paired_products(L, il, n, table)) card_products(L, il, n, table);
-#if defined(STRATA_GPU_METAL)
-    if (metal_sum_in_tail(L, n)) return true;
-#endif
+    if (sum_in_tail(L, n)) return true;
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if !defined(STRATA_GPU_METAL)
@@ -9579,7 +9577,15 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
                  gone.size(), step_used_.size(), step_cap_, step_made_, step_dropped_, step_unrecorded_);
 }
 
-// n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
+void Engine::begin_eval() {
+    // h_r_ and h_cpu_ may still be the source of the previous call's copies.
+    ck(cudaStreamSynchronize(cs(st_)), "eval");
+    moe_left_ = false;
+    moe_left_scale_ = nullptr;
+    reset_call();
+}
+
+// n tokens from pos() through every layer. The caller decides how far to advance.
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
@@ -9590,11 +9596,7 @@ void Engine::run(const int32_t* tokens, int n) {
     cover(pos_ + n);
     graph_room();
 
-    // h_r_ and h_cpu_ may still be the source of the previous call's copies
-    ck(cudaStreamSynchronize(cs(st_)), "eval");
-    moe_left_ = false;
-    moe_left_scale_ = nullptr;
-    reset_call();
+    begin_eval();
     // Greedy answers have to be a function of the request alone: which experts take the GPU path and which the
     // CPU one decides a layer's sums to the last bit (the two paths add in different orders), so the cache's
     // state at the first layer may not depend on whether an upload happened to have finished.  Every expert on

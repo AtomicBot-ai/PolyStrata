@@ -226,6 +226,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(NOT STRATA_ENABLE_HIP)
     target_sources(strata-poly PRIVATE src/poly/qwen4.cpp src/poly/qwen4_ops.cu)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4)
+    if(STRATA_GEOMETRY STREQUAL "q4_lite")
+      add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)
+      target_include_directories(poly_qwen4_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_cells_test PRIVATE strata_kernels CUDA::cudart)
+      add_executable(poly_qwen4_gdn_test EXCLUDE_FROM_ALL src/poly/qwen4_gdn_test.cpp src/poly/kernels.cu)
+      target_include_directories(poly_qwen4_gdn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_gdn_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                            ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver Threads::Threads)
+    endif()
   endif()
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's

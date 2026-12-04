@@ -5459,6 +5459,56 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
 }
 #endif
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+namespace {
+// One block owns a complete 128-channel Q/K/V head. Normalize Q and K
+// immediately after convolution. The last block prepares the independent gates.
+template<int Rows>
+__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a, float eps, float* snap) {
+    if (blockIdx.x == 64) {
+        int i = threadIdx.x;
+        if (i < Rows * 32) {
+            float g = alpha[i] + dt[i % 32];
+            alpha[i] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[i % 32]);
+            beta[i] = sigmoid(beta[i]);
+        }
+        return;
+    }
+    conv4_silu_body(proj, past, conv, qkv, 8192, Rows, snap, 0, snap ? 1u : 0u);
+    if (blockIdx.x >= 32) return;
+    __shared__ float part[8];
+    for (int r = 0; r < Rows; ++r) {
+        float& x = qkv[r * 8192 + blockIdx.x * 128 + threadIdx.x];
+        float ss = block_sum(x * x, part);
+        x = x / sqrtf(ss + eps) * (blockIdx.x < 16 ? 1.0f / sqrtf(128.0f) : 1.0f);
+    }
+}
+
+// Eight warps per block instead of 32 distribute the 4096 columns across
+// more SMs. Keep the same per-column reduction and rollback arithmetic.
+template<int Rows>
+__global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* beta, float* state,
+                             float* out, float* snap) {
+    gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, 0, snap ? 1u : 0u);
+}
+} // namespace
+
+void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
+                      float* alpha, float* beta, const float* dt, const float* a, float* state,
+                      const float* z, const float* norm, float* out, int rows, float eps, void* stream,
+                      float* conv_snap, float* state_snap) {
+    auto st = cs(stream);
+    auto launch = [&]<int Rows>() {
+        q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps, conv_snap);
+        q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap);
+    };
+    if (rows == 2) launch.template operator()<2>();
+    else launch.template operator()<1>();
+    gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
+}
+#endif
+
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
               float* snap, size_t stride, unsigned snaps, bool sigmoid_gate) {

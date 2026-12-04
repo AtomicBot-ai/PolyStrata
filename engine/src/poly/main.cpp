@@ -797,7 +797,17 @@ struct Session {
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                // With resident Qwen4 CUDA replay the draft is already paid for.
+                // Dropping it on confidence alone can also record a separate
+                // one-row graph. Keep the normal cost gate for asking, and
+                // recheck placement because the cache can shrink mid-request.
+                bool use_pair = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                use_pair = blocks && card_picks && engine.draft_card_picks() && most == 2 && !k &&
+                           engine.cached_experts() == engine.total_experts();
+#endif
+                const bool ready_pair = use_pair && joined_token >= 0;
+                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once()) || ready_pair;
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
@@ -839,7 +849,7 @@ struct Session {
                             ++n_d;
                         }
                     } else {
-                        for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
+                        for (int32_t from = t; n_d < max_d && (guesses.wants(n_d) || ready_pair); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             const bool ready = n_d == 0 && joined_token >= 0;
@@ -847,7 +857,7 @@ struct Session {
                                 d[n_d] = joined_token;
                                 p = joined_prob;
                             } else d[n_d] = engine.draft(from, n_d, &p);
-                            if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at))) break;
+                            if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at)) && !use_pair) break;
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
@@ -2683,6 +2693,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();
+        o.cli_kernel_defaults = true;
         loaded = Engine::open(o);
         Engine& engine = *loaded;
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",

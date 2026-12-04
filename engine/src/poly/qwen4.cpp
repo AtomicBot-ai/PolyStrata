@@ -56,37 +56,45 @@ void Qwen4::load_geometry() {
 #elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
 #else
-    // PLE reads host history.
-    // Select by the actual mixer format, including renamed AtomicChat files.
-    // Keep the measured replay path with IQ2 unless explicitly disabled.
     const auto* down = gg_->find("blk.0.hc_attn_down.weight");
     const bool compatible = kernels::fused_gr_supported(E, 4, 256);
     const bool q5_mix = compatible && down && down->type == uint32_t(quant::Type::Q5_K);
-    const auto enabled = [q5_mix](const char* name) {
+    const bool fast = compatible && down && (q5_mix || down->type == q8);
+    // Native kernels cache environment switches process-wide. Leave multi-model
+    // library callers alone and respect explicit overrides in the single-model CLI.
+    if (fast && opt_.cli_kernel_defaults) {
+        int device;
+        cudaDeviceProp prop{};
+        ck(cudaGetDevice(&device), "Qwen4 device");
+        ck(cudaGetDeviceProperties(&prop, device), "Qwen4 device properties");
+        if (prop.major == 12 && prop.minor == 0) {
+            auto set_default = [](const char* key, const char* value) {
+                if (std::getenv(key)) return;
+#ifdef _WIN32
+                _putenv_s(key, value);
+#else
+                setenv(key, value, 0);
+#endif
+            };
+            set_default("STRATA_Q80_ROWS1", "1");
+            set_default("STRATA_EXP_MODE", "8");
+        }
+    }
+    const auto enabled = [fast](const char* name) {
         const char* value = std::getenv(name);
-        return value ? std::strcmp(value, "1") == 0 : q5_mix;
+        return value ? std::strcmp(value, "1") == 0 : fast;
     };
     opt_.graphs = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_GRAPHS");
     cuda_attention_ = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_ATTN");
     const char* mix = std::getenv("STRATA_POLY_QWEN4_CUDA_MIX");
     expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix;
-    cuda_mix_ = expand_mix_ || (mix && std::strcmp(mix, "1") == 0);
-    const char* pass = std::getenv("STRATA_POLY_QWEN4_CUDA_PASS");
-    pass_replay_ = !opt_.draft && cuda_attention_ && pass && std::strcmp(pass, "1") == 0;
-    const char* quant = std::getenv("STRATA_POLY_QWEN4_CUDA_QFUSE");
-    fuse_quant_ = !opt_.draft && cuda_mix_ && quant && std::strcmp(quant, "1") == 0;
-    const char* mtp = std::getenv("STRATA_POLY_QWEN4_CUDA_MTP");
-    if (opt_.draft && cuda_attention_ && mtp && std::strcmp(mtp, "1") == 0) {
-        pass_replay_ = true;
-        fuse_quant_ = cuda_mix_;
-        // As in Strata's Verifier::init, select the staged BF16 read only
-        // after its on-device comparison against the plain kernel succeeds.
-        if (q5_mix && expand_mix_) kernels::fused_gr_check();
-    }
-    if (q5_mix)
-        std::fprintf(stderr, "strata-poly: Qwen4 Q5_K mixers %s, graphs %s, attention replay %s\n",
-                     expand_mix_ ? "expanded to BF16" : "packed", opt_.graphs ? "on" : "off",
-                     cuda_attention_ ? "on" : "off");
+    cuda_mix_ = mix ? expand_mix_ || std::strcmp(mix, "1") == 0 : fast;
+    group_pairs_ = enabled("STRATA_POLY_QWEN4_CUDA_GROUP");
+    pass_replay_ = cuda_attention_ && enabled(opt_.draft ? "STRATA_POLY_QWEN4_CUDA_MTP" : "STRATA_POLY_QWEN4_CUDA_PASS");
+    fuse_quant_ = cuda_mix_ && enabled("STRATA_POLY_QWEN4_CUDA_QFUSE") && (!opt_.draft || pass_replay_);
+    if (opt_.draft && pass_replay_ && q5_mix && expand_mix_) kernels::fused_gr_check();
+    std::fprintf(stderr, "Qwen4 CUDA: graphs=%d attention=%d pass=%d mix=%d q5_bf16=%d qfuse=%d group=%d\n",
+                 int(opt_.graphs), cuda_attention_, pass_replay_, cuda_mix_, q5_mix && expand_mix_, fuse_quant_, group_pairs_);
 #endif
     Qwen35::load_geometry();
     if (opt_.draft && !draft_)
@@ -468,13 +476,32 @@ void Qwen4::metal_prepare_tokens(const int32_t* tokens, int n) {
 }
 #endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// Piggyback on run's existing input-buffer wait. Always read the actual
+// recurrent state, including after a rejected draft or a conversation swap.
+void Qwen4::begin_eval() {
+    if (pos_)
+        ck(cudaMemcpyAsync(history_, state_ + Qwen35::recurrent_floats() + 9 * H, 2 * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "PLE input history");
+    Engine::begin_eval();
+    staged_ = true;
+}
+#endif
+
 // The saved device history stays authoritative across resets and parked requests.
 float* Qwen4::prepare_ple(int n, float* ids) {
     float prev[2] = {248044, 248044};
-    if (pos_)
-        ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
-    // The stream may still be reading host_ even at position zero after a reset.
-    ck(cudaStreamSynchronize(cs(st_)), "PLE history");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (staged_) {
+        staged_ = false;
+        if (pos_) std::memcpy(prev, history_, sizeof(prev));
+    } else
+#endif
+    {
+        // Layer-major calls can bypass run. Also wait for prior host_ reads at position zero.
+        if (pos_) ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
+        ck(cudaStreamSynchronize(cs(st_)), "PLE history");
+    }
     host_.resize(size_t(n) * (E + 2));
     float* tail = host_.data() + size_t(n) * E;
     for (int i = 0; i < n; ++i) {
@@ -526,11 +553,19 @@ void Qwen4::ple(int n) {
             continue;
         Q4Args conv{{r_ + start * H, norm_ + start * H, gated_ + start * H, fp(conv_), past},
                     Q4Op::PleConv, i + 1 - start};
+#if !defined(STRATA_USE_HIP)
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_optimize && conv.n >= 9) {
+#else
+        if (conv.n >= 9) {
+#endif
             // All nine history rows come from this segment. Read the old
             // history concurrently, then publish the tail before any snapshot.
+#if defined(STRATA_GPU_METAL)
             q4_dispatch(st_, 32 * conv.n, conv, "q4_ple_rows", 256);
+#else
+            q4_run(st_, 32 * conv.n, conv);
+#endif
             ck(cudaMemcpyAsync(past, norm_ + (i - 8) * H, 9 * H * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)), "PLE convolution history");
         } else
@@ -583,6 +618,19 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
 #endif
     {
         if (!attn_quantized) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        // The loader checks Qwen4 geometry. Split sequences and more general
+        // snapshot masks still use the ordinary recurrence.
+        if (b.gdn && n <= 2 && !rows_of_ && snap_bits_ <= 1) {
+            lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
+            lin_pair(b.alpha, b.beta, xn_, alpha_, beta_, n, xq_);
+            qwen4_gdn_decode(proj_, b.past, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s,
+                             z_, fp(b.o_norm), gated_, n, rms_eps_, st_,
+                             snap_bits_ ? snap_at_ + (b.past - state_) : nullptr,
+                             snap_bits_ ? snap_at_ + (b.s - state_) : nullptr);
+            lin(b.wo, gated_, ao_, n);
+        } else
+#endif
         if (b.gdn)
             gdn(b, n);
         else
@@ -616,7 +664,12 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
 }
 
 void Qwen4::layer_tail(Layer& l, int, int n) {
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (sum_in_tail(l, n)) {
+        q4_combine(st_, d_, d_wts_, fo_, sg_, inject_, r_, n);
+        return;
+    }
+#elif defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
         q4_dispatch(st_, n * 8, Q4Args{{d_, d_wts_, fo_, sg_, inject_, r_}, Q4Op::Inject, n}, "q4_combine", 256);
         return;
@@ -793,6 +846,7 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    history_ = static_cast<float*>(hmalloc(2 * sizeof(float), "Qwen4 token history"));
     // One cell per page maps Strata's reader directly onto Poly's [cell,head,dim]
     // buffers. Reuse score_ for split attention, including after cache resizing.
     const auto shape = kernels::qsa_real_shapes();
@@ -813,8 +867,7 @@ void Qwen4::alloc_caches() {
 #endif
     if (draft_card_picks()) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-        const char* group = std::getenv("STRATA_POLY_QWEN4_CUDA_GROUP");
-        if (group && std::strcmp(group, "1") == 0) {
+        if (group_pairs_) {
             pair_plan_ = dmalloc(sizeof(Q4PairPlan), "Qwen4 expert groups");
             pair_scratch_ = dmalloc(kernels::native_expert_scratch_bytes(16, 512), "Qwen4 grouped products");
         }

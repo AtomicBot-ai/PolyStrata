@@ -572,6 +572,14 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
               float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
               bool sigmoid_gate = false);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// Qwen4 only. One or two rows, optionally checkpointing the first.
+void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
+                      float* alpha, float* beta, const float* dt, const float* a, float* state,
+                      const float* z, const float* norm, float* out, int rows, float eps, void* stream,
+                      float* conv_snap, float* state_snap);
+#endif
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows
 /// [first[k], first[k] + rows[k]) of the call, its state in state[k], and snap[k], when not null, takes the state as
 /// it is after its first row (a token and its guess).  CUDA only.
