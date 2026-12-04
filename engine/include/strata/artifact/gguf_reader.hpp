@@ -20,6 +20,7 @@
 //
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
+#include "strata/artifact/qwen4_views.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -403,6 +404,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
+inline uint64_t tensor_payload_bytes(const TensorInfo& t);
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -416,6 +419,7 @@ public:
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
+    uint64_t stored_tensor_count() const { return stored_count_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
@@ -529,6 +533,15 @@ private:
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
         }
+        stored_count_ = n_tensors;
+        if (get("qwen4exp.nextn_predict_layers") || names.count("blk.0.hc_attn_down_inject.weight")) {
+            auto num = [&](const char* key) -> uint64_t {
+                const auto* v = get(std::string("qwen4exp.") + key);
+                return v ? v->u : 0;
+            };
+            qwen4_views(tensors_, num("block_count"), num("nextn_predict_layers"),
+                        num("hyper_connection.count"), num("ssm.inner_size"), tensor_payload_bytes);
+        }
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
@@ -546,6 +559,7 @@ private:
 
     std::string path_;
     const uint8_t* base_ = nullptr;
+    uint64_t stored_count_ = 0;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
 #ifdef _WIN32
@@ -653,7 +667,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.stored_tensor_count();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -826,6 +840,17 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // Qwen4-35B-A3B stores its optional draft block after the trunk. Only the
+    // trunk follows full_attention_interval and participates in normal decoding.
+    const int64_t blocks = g.n_layers;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL ||
+            v->u >= (uint64_t) blocks)
+            return p + "nextn_predict_layers must be a nonnegative integer smaller than block_count";
+        g.n_mtp_layers = (int64_t) v->u;
+        g.n_layers -= g.n_mtp_layers;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -833,6 +858,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (value_length != g.head_dim)
         return p + "attention.value_length = " + std::to_string(value_length) + " and attention.key_length = " +
                std::to_string(g.head_dim) + ": the attention kernels use one head width for both";
+    g.n_ff_shexp = ff_shexp;
     if (ff_shexp != g.n_ff)
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
@@ -863,8 +889,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) blocks || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(blocks) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent

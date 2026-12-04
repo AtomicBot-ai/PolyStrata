@@ -1,5 +1,5 @@
 // include/strata/core/geometries/q4_lite.hpp - G1, the 35B-A3B class scaled onto Flash-Next's layer set: hidden 2048, 40 layers, 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256
-// A synthetic target (phaseA-tests/qwen4/GEOMETRY-MAP.md section 5), not a published model.
+// Matches Qwen4-35B-A3B (40 trunk layers, excluding the optional embedded draft).
 #pragma once
 
 namespace strata::core {

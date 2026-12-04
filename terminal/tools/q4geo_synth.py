@@ -385,13 +385,13 @@ def header_text(s: dict, label: str, source: str) -> str:
 
 
 def shape_from_gguf(path: str) -> dict:
-    from gguf_reader import GGUFFile
+    from gguf_reader import GGUFFile, qwen4_trunk_layers
     g = GGUFFile(pathlib.Path(path))
     md = g.metadata
     p = "qwen4exp."
     gi = lambda k, d=None: int(md[p + k]) if (p + k) in md else d
     s = dict(FLASH)
-    s.update(n_embd=gi("embedding_length"), n_layers=gi("block_count"), n_head=gi("attention.head_count"),
+    s.update(n_embd=gi("embedding_length"), n_layers=qwen4_trunk_layers(md), n_head=gi("attention.head_count"),
              n_head_kv=gi("attention.head_count_kv"), head_dim=gi("attention.key_length", 256), n_rot=gi("rope.dimension_count", 64),
              ssm_state=gi("ssm.state_size", 128), ssm_k_heads=gi("ssm.group_count", 16), ssm_v_heads=gi("ssm.time_step_rank", 48),
              ssm_d_conv=gi("ssm.conv_kernel", 4), idx_q_heads=gi("attention.indexer.head_count", 4),

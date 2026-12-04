@@ -340,11 +340,11 @@ class SyntheticSets(unittest.TestCase):
         self.assertTrue(any("TQ1_0" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "unknown-pre")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen4'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'unknown-pre'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
 
     def test_known_layers_under_a_new_architecture_name_are_case_b(self):
         def rename(files):

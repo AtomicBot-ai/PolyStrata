@@ -122,6 +122,7 @@ WIN = os.name == "nt"
 # day.  Every file has a fixed size and SHA-256 too (REPO_PINS); a revision the repository no longer has stops the
 # download (download()), unless a tester sets STRATA_ALLOW_UNPINNED=1.
 HF_REVISIONS = {
+    "AtomicChat/Qwen4-35B-A3B-GGUF": "68efc5e44f4c93ea83c72e6716c3e5d6d097511d",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",        # 2026-09-29
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d",   # 2026-10-07 (adds IQ3_S)
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "bba88856f8c3c0c9e40e45f82d05e228b814ac43",  # 2026-10-19 (the new expert-pruned shard 1)
@@ -497,6 +498,18 @@ UNSLOTH_V31_REVISION = "d96201194f103c906994f283f504209dc8d2a10c"          # 202
 UNSLOTH_V31_IQ4_XS = "UD-IQ4_XS-v31"      # the catalog name of the new UD-IQ4_XS (its files on the Hub have the pinned one's names, with four shards instead of three)
 UNSLOTH_V31_ENGINE = (0, 1, 57)       # the engine that ships with these sets (i-quant experts with Q2_0 / IQ4_NL / Q5_0 downs, a Q6_K dense side)
 
+QWEN4_FILES = {
+    "Qwen4-35B-A3B-AD-IQ2_XS.gguf": (24229947680, "25aeccd8ed49780348d9f926efc6c87090d09f29e73f61d256cbf6a2be580f52"),
+    "Qwen4-35B-A3B-AD-IQ3_S.gguf": (31088349472, "662ef4b8404f8c6246d0bc491f6810bfdc85e517ffa1f7da06a454a3cbed93fc"),
+    "Qwen4-35B-A3B-AD-IQ4_XS.gguf": (35430220064, "d9215ed75d57d8026d11fdd832b273faa050149658faa5571b17944f46854759"),
+    "Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf": (36016656672, "26caec88e4c5435f0ba5c9faac93670b16fd5e7428f4372f8c597a1f4551a2e1"),
+    "Qwen4-35B-A3B-AD-Q4_K_M.gguf": (38576714016, "9afff24ac4f94c61e651919bf5344e4a846a501410580dde046f3ab27a5fd3e4"),
+    "Qwen4-35B-A3B-AD-Q5_K_M.gguf": (43652587808, "ca02d9d005a664aa796b5cabd14e87d782710d5f9c3f75c2ea21ef09ec770a07"),
+    "Qwen4-35B-A3B-AD-Q6_K.gguf": (54142177568, "19b44b986064b65b1f0a50d46d64d6d686b4ff83f2774e8061be3adaa1234b0c"),
+    "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": (38232744032, "d2723a46a39ce2bedd3f047a9e368bc7607b3be661f12cd1949eb43e5f24536d"),
+    "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": (21760487648, "f1ff5ab69df9530bbb40f7a534550e861a1d7acc10c3358c06c486273bf069c6"),
+}
+
 MODELS = {
     # the original model only for now: Swift 1.5's Q2_0 files split one layer's experts across the two shards, which
     # the pack tool (tools/iq_pack.py) cannot prepare yet (#171)
@@ -775,6 +788,23 @@ UNSLOTH_MIN_RAM_GB = 48         # the RAM-budget mode below which setup says an 
 # 204800 (200K) sits between 128K and 256K: it is inside the trained 262144, so it needs no rope scaling and
 # costs ~2.8 GB of 8-bit KV with IQ3_S (vs ~3.6 GB at 256K) - a middle step for PCs that cannot hold 256K.
 CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
+# AtomicChat Qwen4. Expert bytes come from the GGUF directories (40 trunk layers).
+# RAM is a setup estimate. Q8_0 already names a Flash-Next pack in the shared catalog.
+# _trunk is the decimal GB of main weights, excluding the row-accessed lookup table and draft.
+for _q, _arena, _ram, _trunk in (
+    ("AD-IQ2_XS", 10.0, 32, 12.21), ("AD-IQ3_S", 15.6, 40, 18.64), ("AD-IQ4_XS", 18.6, 48, 21.7),
+    ("AD-Q4_K_M-Compact", 20.5, 48, 23.57), ("AD-Q4_K_M", 20.5, 48, 23.57), ("AD-Q5_K_M", 24.3, 56, 27.37),
+    ("AD-Q6_K", 28.4, 64, 31.46), ("Q8_0", 34.3, 72, 37.31),
+):
+    _parts = 2 if _q == "Q8_0" else 1
+    _file = "Qwen4-35B-A3B-{q}" + ("-{i:05d}-of-00002" if _parts == 2 else "") + ".gguf"
+    _bytes = sum(QWEN4_FILES[_file.format(q=_q, i=i)][0] for i in range(1, _parts + 1))
+    MODELS[_q if _parts == 1 else "Q8_0-Qwen4"] = {
+        "about": "AtomicChat " + _q + " (experimental, text only)", "download_gb": round(_bytes / 1e9, 2),
+        "ram_gb": _ram, "arena_gb": _arena, "trunk_gb": _trunk, "families": ("qwen4",), "budget": True, "vision": False,
+        "quant": _q, "file": _file, "shards": _parts,
+    }
+
 # The model families: the same architecture, weights in the same three GSQ-RCO sizes, different files.
 FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "by": "Qwen; GSQ-RCO quants by ISTA-DASLab",
@@ -1337,6 +1367,10 @@ FAMILIES = {
                              (32785752352, "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"),
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
+    "qwen4": {"title": "Qwen4-35B-A3B", "by": "Qwen, quantized by AtomicChat", "about": "experimental, text only, source build",
+              "hf": hf("AtomicChat/Qwen4-35B-A3B-GGUF"), "file": "Qwen4-35B-A3B-{q}.gguf",
+              "shards": 1, "tag": "qwen4-", "name": "qwen4-35b-a3b", "shape": "q4_lite", "vision": False,
+              "drafter": "none", "pack_args": ["--compat-bf16"], "sha256": QWEN4_FILES, "license": "Apache-2.0"},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -1396,6 +1430,7 @@ HY4_FAMILIES = {
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
 REPO_PINS = {
+    "AtomicChat/Qwen4-35B-A3B-GGUF": QWEN4_FILES,
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF": ISTA_FILES,
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": SWIFT_FILES,
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": CODER_FILES,
@@ -2961,11 +2996,15 @@ def model_shards(fam: dict, model: str) -> int:
 
 
 def budget_model(cfg: dict) -> str:
-    """The Unsloth model a config with a RAM budget runs, from its --native shard's name (UD-Q4_K_XL by default)."""
+    """The model a config with a RAM budget runs, from its --native shard's name (UD-Q4_K_XL by default)."""
     a = cfg.get("args", [])
     native = Path(a[a.index("--native") + 1]).name.upper() if "--native" in a and a.index("--native") + 1 < len(a) \
         else ""
-    mine = [m for m, d in MODELS.items() if d.get("budget") and f"-{model_quant(m).upper()}-" in native]
+    for model in family_models("qwen4"):
+        if native == model_file(FAMILIES["qwen4"], model, 1).upper():
+            return model
+    mine = [m for m, d in MODELS.items() if d.get("budget") and "qwen4" not in d.get("families", ())
+            and f"-{model_quant(m).upper()}-" in native]
     if len(mine) > 1:                                  # the pinned UD-IQ4_XS (three shards) and the v3.1 one (four): the shard count in the name tells them apart
         count = re.search(r"-OF-(\d{5})\.GGUF$", native)
         mine = [m for m in mine if count and MODELS[m].get("shards") == int(count.group(1))] or mine
@@ -4256,6 +4295,8 @@ UNSUPPORTED_WHY = {"UD-IQ1_S": "UD-IQ1_S mixes two expert formats in one layer, 
 
 def gguf_unsupported(name: str) -> str | None:
     """#444: the quantization a GGUF's name says, when it is one PolyStrata cannot run (not a setup size); else None."""
+    if name in QWEN4_FILES:  # AD names can end in a quant also used by unrelated files.
+        return None
     m = GGUF_QUANT.search(name)
     return m.group(1) if m and m.group(1).upper() not in MODELS and not name.lower().startswith("mmproj") else None
 
@@ -11593,10 +11634,10 @@ def shape_engine_fetch(a):
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (Hy4 or Qwen4) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape != shape_engine.HY4_SHAPE:
+    if shape not in (shape_engine.HY4_SHAPE, "q4_lite"):
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
@@ -11612,12 +11653,12 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
-    cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_TESTS=OFF"]
+    cfg_cmd += ["-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_BUILD_HY4=ON" if shape == shape_engine.HY4_SHAPE else f"-DSTRATA_GEOMETRY={shape}"]
     if hip:
         cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
     else:
         cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]
-    target = "strata-hy4"
+    target = Path(exe_name).stem
     say(f"  compiling {target} locally (--build) in {build_dir} ...")
     run(cfg_cmd)
     run([cmake, "--build", str(build_dir), "--target", target, "--config", "Release"])
@@ -11632,7 +11673,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     shutil.copy2(built, dst)
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
-    meta = {"version": "local", "backend": "hip" if hip else "cuda",
+    meta = {"version": source_version() if shape == "q4_lite" else "local", "backend": "hip" if hip else "cuda",
             "source": "local", "shape": shape, "entrypoint": exe_name}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
@@ -11641,12 +11682,12 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the PolyStrata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` locally (#6588)."""
+    separate component next to the PolyStrata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles the selected shape locally."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape == shape_engine.HY4_SHAPE:
+        if shape in (shape_engine.HY4_SHAPE, "q4_lite"):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
@@ -13292,6 +13333,10 @@ def main() -> int:
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
+    if a.family == "qwen4" and a.model == "Q8_0":
+        a.model = "Q8_0-Qwen4"
+    if a.family == "qwen4" and (CONTROL or a.backend == "sycl"):
+        fail("Qwen4-35B-A3B needs a CUDA, HIP or Metal source build")
     if a.prepare_pack:                                 # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
@@ -13739,6 +13784,12 @@ def main() -> int:
         warn(f"--gguf-dir does not apply to {fam['title']}: its files are ready-made packs, not GGUF shards")
         a.gguf_dir = None
     ok(f"model: {fam['title']}")
+    if family == "qwen4":
+        if CONTROL:
+            fail("Qwen4-35B-A3B needs a source build. Run setup from the checkout.")
+        if a.mtp == "on" or a.vision in ("yes", "gpu", "cpu") or getattr(a, "drafter", None) == "dflash2":
+            fail("Qwen4-35B-A3B currently supports text without a draft model")
+        a.build, a.vision, a.mtp, a.feed_no_drafter = True, "no", "off", True
     if fam.get("feed") and fam.get("drafter") == "none" and a.mtp is None:
         a.mtp = "off"                                  # the feed says this model has no draft layer: the Flash-Next one (fetched below for every qwen4exp model) is not its own
         a.feed_no_drafter = True                       # and no drafter at its starts either: the run config says "drafting": "off" (setup_config; APP-LIN 0.2.14)
@@ -14186,13 +14237,15 @@ def main() -> int:
     mtp = ready_paths(model, models_dir)["mtp"] if prepared else \
         (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
     rt = mtp / "rt"
-    corrupt = (rt / "experts.bin").exists() and not prepared and mtp_corrupt(mtp, env)
+    corrupt = family != "qwen4" and (rt / "experts.bin").exists() and not prepared and mtp_corrupt(mtp, env)
     if corrupt:
         warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
              "fetching them again and rebuilding the draft layer")
     if getattr(a, "drafter_auto", False) and not (rt / "experts.bin").exists() and not fetch_dflash2_drafter(data, fam, model, hip, gpu):
         a.drafter = None                               # P14: the DFlash2 drafter could not be had: the MTP layer, as before (never no drafter)
-    if a.mtp == "off" and not (rt / "experts.bin").exists():
+    if family == "qwen4":
+        ok("Qwen4 runs without a draft layer")
+    elif a.mtp == "off" and not (rt / "experts.bin").exists():
         ok("the draft layer (MTP) is off: its ~5 GB are not downloaded (`--mtp on` fetches it later)")   # round 8, N3
     elif getattr(a, "drafter", None) == "dflash2" and not (rt / "experts.bin").exists():
         ok("DFlash2 is the drafter: the MTP draft layer's ~5 GB are not downloaded (choosing the MTP later fetches it once)")
@@ -14207,12 +14260,13 @@ def main() -> int:
                 env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(home() / f"strata-{tag.lower()}.json")
-    if (rt / "experts.bin").exists():
+    if family != "qwen4" and (rt / "experts.bin").exists():
         refresh_draft_vocab(rt, draft_vocab or "cjk")
         ok(f"MTP draft layer: {rt}")
-    refresh_dflash2_vocab(data, draft_vocab or "cjk")        # an existing DFlash2 copy follows the choice too
-    for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
-        say("  " + line)
+    if family != "qwen4":
+        refresh_dflash2_vocab(data, draft_vocab or "cjk")
+        for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):
+            say("  " + line)
 
     # ---- 7. the start script
     step(7, "writing the start script")

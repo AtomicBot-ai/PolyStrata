@@ -94,6 +94,15 @@ inline void dequantize_q4_0(const uint8_t* block, float* out) {
     }
 }
 
+// Q4_1 stores a half scale and minimum followed by 16 pairs of unsigned nibbles.
+inline void dequantize_q4_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block)), m = fp16_to_fp32(read_u16(block + 2));
+    for (int j = 0; j < 16; ++j) {
+        out[j] = d * (block[4 + j] & 15) + m;
+        out[j + 16] = d * (block[4 + j] >> 4) + m;
+    }
+}
+
 // ---- Q5_0: 32 elements from a 22-byte block. Same nibble layout as Q4_0 plus a 5th bit per element
 // packed in qh[4]; the 32 bits of qh are the high bits of elements 0..31 in order.
 inline void dequantize_q5_0(const uint8_t* block, float* out) {

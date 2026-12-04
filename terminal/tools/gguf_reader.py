@@ -93,6 +93,43 @@ _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i
              "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}
 
 
+def qwen4_trunk_layers(metadata):
+    """GGUF counts the optional trailing draft blocks in block_count."""
+    blocks = metadata["qwen4exp.block_count"]
+    draft = metadata.get("qwen4exp.nextn_predict_layers", 0)
+    if type(draft) is not int or not 0 <= draft < blocks:
+        raise ValueError("qwen4exp.nextn_predict_layers must be a nonnegative integer smaller than block_count")
+    return blocks - draft
+
+
+def qwen4_views(t, metadata):
+    """Expose consecutive row ranges without copying weights (qwen4_views.hpp)."""
+    if not t.name.startswith("blk.") or "qwen4exp.block_count" not in metadata:
+        return (t,)
+    _, layer, key = t.name.split(".", 2)
+    if int(layer) >= metadata["qwen4exp.block_count"]:
+        raise ValueError(f"layer outside block_count: {t.name}")
+    if int(layer) >= qwen4_trunk_layers(metadata):
+        return ()
+    if key == "attn_qkv_gate.weight":
+        first, second, tail = "attn_qkv", "attn_gate", metadata["qwen4exp.ssm.inner_size"]
+    elif key == "ssm_beta_alpha.weight":
+        first, second = "ssm_beta", "ssm_alpha"
+        tail = t.shape[-1] // 2 if t.shape[-1] % 2 == 0 else 0
+    elif key in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        prefix = key.split("down")[0]
+        first, second, tail = prefix + "down", prefix + "inject", metadata["qwen4exp.hyper_connection.count"]
+    else:
+        return (t,)
+    block, _ = BLOCK_GEOMETRY[t.type_name]
+    if len(t.shape) != 2 or t.shape[0] % block or not 0 < tail < t.shape[1]:
+        raise ValueError(f"invalid fused shape: {t.name}")
+    a = dataclasses.replace(t, name=f"blk.{layer}.{first}.weight", shape=[t.shape[0], t.shape[1] - tail])
+    b = dataclasses.replace(t, name=f"blk.{layer}.{second}.weight", shape=[t.shape[0], tail],
+                            offset=t.offset + a.expected_bytes())
+    return a, b
+
+
 class GGUFFile:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)

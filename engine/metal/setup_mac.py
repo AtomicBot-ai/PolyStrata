@@ -102,6 +102,13 @@ for _family in ("qwen", "swift", "coder", "unsloth", "nvfp4"):
                                       "estimate": True})   # (mac_fit.app_sizes leaves these out of the app's list)
 
 
+for _model, _spec in S.family_models("qwen4").items():
+    # The n-gram table is accessed by row. Metal maps the trunk and the expert weights.
+    MAC_MODELS[_model] = {"shard1_gb": _spec["trunk_gb"], "tested": False, "family": "qwen4",
+                          "no_mtp": True, "estimate": True, "shards": _spec["shards"]}
+    MAC_ABOUT[_model] = _spec["about"]
+
+
 def model_catalog() -> dict:
     """All installer choices, keyed by family and then quantization (never quant alone)."""
     result = {}
@@ -188,12 +195,17 @@ def tool(name: str) -> str:
     return str(p) if p.exists() else (shutil.which(name) or name)
 
 
-def engine_current(poly: bool = False, *, engine: str | None = None) -> bool:
+def engine_dir(shape: str) -> Path:
+    return BUILD_DIR.with_name(f"{BUILD_DIR.name}-{shape}") if shape else BUILD_DIR
+
+
+def engine_current(poly: bool = False, *, engine: str | None = None, shape: str = "") -> bool:
     engine = engine or ("strata-poly" if poly else "strata")
-    exe = BUILD_DIR / engine
+    build_dir = engine_dir(shape)
+    exe = build_dir / engine
     stamp = "BUILD.json" if engine == "strata" else f"BUILD-{engine.removeprefix('strata-')}.json"
     try:
-        meta = json.loads((BUILD_DIR / stamp).read_text(encoding="utf-8"))
+        meta = json.loads((build_dir / stamp).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return exe.exists() and meta.get("version") == S.source_version() and meta.get("source") == source_digest()
@@ -211,24 +223,27 @@ def source_digest() -> str:
     return h.hexdigest()
 
 
-def build_engine(llama: Path, jobs: int | None = None, *, poly: bool = False, engine: str | None = None) -> Path:
+def build_engine(llama: Path, jobs: int | None = None, *, poly: bool = False, engine: str | None = None, shape: str = "") -> Path:
     """The Metal engine from source: cmake + ninja (pip's), Apple's clang from the Command Line Tools."""
     engine = engine or ("strata-poly" if poly else "strata")
-    exe = BUILD_DIR / engine
+    build_dir = engine_dir(shape)
+    exe = build_dir / engine
     stamp = "BUILD.json" if engine == "strata" else f"BUILD-{engine.removeprefix('strata-')}.json"
-    if engine_current(engine=engine):
+    if engine_current(engine=engine, shape=shape):
         S.ok(f"Metal engine: {exe} (built for this source)")
         return exe
     mcpp = metal_cpp()
     S.ensure_build_tools()                                # cmake and ninja are in requirements-build.txt, not requirements.txt (#3403)
     S.say("  Building the Metal engine from source (5-15 minutes the first time) ...")
-    BUILD_DIR.mkdir(exist_ok=True)
-    log = BUILD_DIR / "build.log"
+    build_dir.mkdir(exist_ok=True)
+    log = build_dir / "build.log"
     env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
-    cfg = [tool("cmake"), "-S", str(ROOT / "metal"), "-B", str(BUILD_DIR), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+    cfg = [tool("cmake"), "-S", str(ROOT / "metal"), "-B", str(build_dir), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
            f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}", f"-DMETAL_CPP_DIR={mcpp}", *S.ggml_defs(llama)]
     cfg += [f"-DSTRATA_METAL_POLY={'OFF' if engine == 'strata' else 'ON'}"]
-    build = [tool("ninja"), "-C", str(BUILD_DIR), exe.name] + (["-j", str(jobs)] if jobs else [])
+    if shape:
+        cfg.append(f"-DSTRATA_GEOMETRY={shape}")
+    build = [tool("ninja"), "-C", str(build_dir), exe.name] + (["-j", str(jobs)] if jobs else [])
     with open(log, "w", encoding="utf-8") as f:
         for cmd in (cfg, build):
             rc = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, env=env)
@@ -236,7 +251,7 @@ def build_engine(llama: Path, jobs: int | None = None, *, poly: bool = False, en
                 S.fail(f"the Metal engine did not build (see {log})",
                        "the last lines of the log name the problem; the Command Line Tools must be up to date "
                        "(softwareupdate --list)")
-    (BUILD_DIR / stamp).write_text(json.dumps({"version": S.source_version(), "source": source_digest(),
+    (build_dir / stamp).write_text(json.dumps({"version": S.source_version(), "source": source_digest(),
                                                       "backend": "metal"}, indent=1), encoding="utf-8")
     S.ok(f"Metal engine built: {exe}")
     return exe
@@ -710,6 +725,8 @@ def _feed_models(argv, interactive: bool) -> None:
     peek = lambda flag: next((v.split("=", 1)[1] if v.startswith(flag + "=") else args[i + 1] if i + 1 < len(args) else None   # noqa: E731
                               for i, v in enumerate(args) if v == flag or v.startswith(flag + "=")), None)
     family, model = peek("--family"), peek("--model")
+    if family == "qwen4":
+        return
     if (family and family not in ("qwen", "unsloth", "gyro")) or (model and model not in MAC_MODELS) or interactive:
         S.feed_models_setup(peek("--feed"))
 
@@ -754,6 +771,8 @@ def main(argv=None) -> int:
                          "slower; default: asked, yes)")
     P.add_arguments(ap)
     a, rest = ap.parse_known_args(argv)
+    if a.family == "qwen4" and a.model == "Q8_0":
+        a.model = "Q8_0-Qwen4"
     if a.list_models:
         for family, entry in model_catalog().items():
             S.say(f"{family}: {entry['title']} — {entry['metal_engine']} Metal")
@@ -812,6 +831,8 @@ def main(argv=None) -> int:
     sizes = S.family_models(a.family) if a.family else MAC_MODELS
     if a.model and a.model not in sizes:
         S.fail(f"{a.family} has no {a.model} file", "choose one of: " + ", ".join(sizes))
+    if a.family == "qwen4":
+        rec = S.recommended_size(a.family, list(sizes), info["ram_gb"])
     if rec not in sizes:
         rec = min(sizes, key=lambda m: S.MODELS[m]["download_gb"])
     if a.model:
@@ -826,6 +847,14 @@ def main(argv=None) -> int:
                                 str(names.index(rec) + 1), a.yes)) - 1]
     for n in model_note(model, info["ram_gb"], a.family):
         S.warn(n)
+    family = a.family or MAC_MODELS[model].get("family", "qwen")
+    fam = S.FAMILIES[family]
+    shape = fam.get("shape", "")
+    no_draft = MAC_MODELS[model].get("no_mtp", False)
+    if family == "qwen4":
+        if a.vision not in (None, "no") or a.mtp == "on":
+            S.fail("Qwen4-35B-A3B currently supports text without a draft model")
+        a.vision = "no"
     vision = a.vision or ("yes" if S.ask("Should the model also read images? (the image encoder, ~1 GB more)",
                                           ["y", "n"], "y", a.yes) == "y" else "no")   # on by default (strata_control/vision_reader.py)
     if vision == "cpu":
@@ -837,8 +866,6 @@ def main(argv=None) -> int:
     if ctx > TESTED_CONTEXT:
         S.say(f"  context {ctx}: measured on the Mac up to {TESTED_CONTEXT} (needles found at 8K-32K); longer is kept")
     S.ok(f"{model}, context {ctx}")
-    family = a.family or MAC_MODELS[model].get("family", "qwen")
-    fam = S.FAMILIES[family]
     tag = fam["tag"] + model
     need = (0 if a.gguf_dir else S.MODELS[model]["download_gb"]) + 6   # --gguf-dir: the files are there already
     if free < need:
@@ -853,8 +880,8 @@ def main(argv=None) -> int:
     llama = S.llama_override()                         # None: ggml is the vendored third_party/strata-ggml (STRATA_GGML_DIR overrides)
     S.ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:7]} (ggml, gguf-py)")
     if a.build:
-        (BUILD_DIR / "BUILD.json").unlink(missing_ok=True)
-    exe = build_engine(llama)
+        (engine_dir(shape) / "BUILD.json").unlink(missing_ok=True)
+    exe = build_engine(llama, shape=shape) if shape else build_engine(llama)
     if a.update:
         # update.sh's own text: "The model files are not touched".  The questions are asked anyway, so when the
         # answers name a model (or an image encoder) that is not here, say it: a silent exit reads like a broken
@@ -889,7 +916,8 @@ def main(argv=None) -> int:
     else:
         files = [models_dir / n for n in model_shard_names(model, family)]
     for s in ([] if ready else files):
-        if s.exists() and (S.done(s) or a.no_download_models and S.whole_shard(s)):
+        local = a.no_download_models or (family == "qwen4" and a.gguf_dir)
+        if s.exists() and (S.done(s) or local and S.whole_shard(s)):
             S.ok(f"{s.name} already downloaded")
             continue
         if a.no_download_models:
@@ -897,7 +925,7 @@ def main(argv=None) -> int:
         S.download(S.model_hf(fam, model) + s.name, s)
     S.check_shards(files)
     for s in files:                                    # the Unsloth files: pinned sizes and SHA-256
-        if (family == "unsloth" or fam.get("feed")) and s.name in fam.get("sha256", {}):       # the family's pins, and UD-Q4_K_XL's second layout by the size on the disk
+        if (family in ("unsloth", "qwen4") or fam.get("feed")) and s.name in fam.get("sha256", {}):       # the family's pins, and UD-Q4_K_XL's second layout by the size on the disk
             S.verify_sha256(s, *S.fam_pin(fam, s), own=bool(a.gguf_dir))
         elif shard_sha(s.name):
             S.verify_sha256(s, *shard_sha(s.name))
@@ -965,14 +993,17 @@ def main(argv=None) -> int:
     mtp = (S.find_in(roots, "mtp/mtp-q2_0.gguf") or data / "mtp" / "mtp-q2_0.gguf").parent
     rt = mtp / "rt"
     stream = ready or streams(model, info["ram_gb"], family)
-    use_mtp = stream_mtp(stream, info["ram_gb"])
-    if stream and not use_mtp:
+    use_mtp = not no_draft and stream_mtp(stream, info["ram_gb"])
+    if no_draft:
+        S.ok("drafting is off for this model")
+    elif stream and not use_mtp:
         S.ok("the experts will stream from the SSD: no MTP draft layer (one token per step is faster there); "
              "./setup.sh --setup on a Mac with more memory adds it")
     elif stream:
         S.ok(f"the experts will stream from the SSD; the MTP draft layer stays on, with --spec {STREAM_SPEC} "
              "(a longer window pays when every window has a fixed cost per layer)")
-    if stream and not ready and info["ram_gb"] < STREAM_MTP_FROM_GB:
+    # The optional contiguous SSD copy assumes 48 layers. Qwen4 streams directly from its GGUF.
+    if stream and not ready and family != "qwen4" and info["ram_gb"] < STREAM_MTP_FROM_GB:
         experts_file(shards[0])           # a small Mac: its misses are many; a big Mac's arena holds most experts
     if use_mtp and not (mtp / "mtp-q2_0.gguf").exists():
         if a.no_download_models:
@@ -988,7 +1019,8 @@ def main(argv=None) -> int:
         S.refresh_draft_vocab(rt, a.draft_vocab or "cjk")
         S.ok(f"MTP draft layer: {mtp / 'mtp-q2_0.gguf'}")
 
-    fetch_drafter(f"{fam['name']}-{model.lower()}", pack.parent.parent)       # DFlash2 is this set's default drafter (the MTP above stays as the fallback); the folder a start looks in
+    if not no_draft:
+        fetch_drafter(f"{fam['name']}-{model.lower()}", pack.parent.parent)       # DFlash2 is this set's default drafter (the MTP above stays as the fallback); the folder a start looks in
 
     # ---- 7. the config, the start script
     S.step(7, "writing the start script")
@@ -998,6 +1030,13 @@ def main(argv=None) -> int:
         cfg["args"] += ["--native-dense-gguf", str(rp["dense"])]
         if "embd" in rp:                               # a prepared pack has the token embedding in its dense GGUF
             cfg["args"] += ["--embd-gguf", str(rp["embd"])]
+    if no_draft:
+        cfg.update(mtp=False, drafting="off")
+    if shape:
+        from strata_control.setup_config import neutral_profile_if_other_shape
+        from tools.gguf_reader import GGUFFile
+        idx = cfg["args"].index("--expert-profile") + 1
+        cfg["args"][idx] = str(neutral_profile_if_other_shape(cfg["args"][idx], shards[0], pack, GGUFFile, S.say))
     if fam.get("profile"):
         cfg["args"][cfg["args"].index("--expert-profile") + 1] = str(ROOT.parent / "terminal" / "data" / fam["profile"])
     if a.parallel is not None:

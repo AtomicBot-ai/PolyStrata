@@ -950,6 +950,60 @@ class FullCatalog(unittest.TestCase):
         self.assertEqual(catalog["qwen36-strata"]["metal_engine"], "strata-q36")
         self.assertEqual(catalog["qwen36"]["metal_engine"], "strata-poly")
 
+    def test_atomic_qwen4_catalog_and_local_setup(self):
+        from contextlib import ExitStack
+        from tools.gguf_writer import GGUFWriter
+
+        fam = setup.FAMILIES["qwen4"]
+        files = set()
+        for model in setup.family_models("qwen4"):
+            names = M.model_shard_names(model, "qwen4")
+            self.assertEqual(setup.budget_model({"args": ["--native", names[0]]}), model)
+            for name in names:
+                files.add(name)
+                self.assertIsNone(setup.gguf_unsupported(name))
+                self.assertEqual(setup.file_pin(setup.model_hf(fam, model) + name), fam["sha256"][name])
+        self.assertEqual(files, set(setup.QWEN4_FILES))
+        self.assertEqual(len(files), 9)
+        self.assertNotEqual(M.engine_dir("q4_lite"), M.engine_dir(""))
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            model = "AD-Q4_K_M-Compact"
+            w = GGUFWriter()
+            for key, value in (("block_count", 41), ("nextn_predict_layers", 1), ("expert_count", 256)):
+                w.add("qwen4exp." + key, value, "u32")
+            shard = w.write(root / setup.model_file(fam, model, 1))
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(setup, "data_folder_for", return_value=(root, []))
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={"chip": "M4 Max", "ram_gb": 48, "macos": "26.0",
+                                              "arm64": True, "clt": "/tools", "perf_cores": 12})
+            patch(M, "engine_pids", return_value=[])
+            build = patch(M, "build_engine", return_value=root / "q4_lite/strata")
+            patch(M, "fetch_drafter", side_effect=AssertionError("wrong drafter"))
+            patch(setup, "download", side_effect=AssertionError("unexpected download"))
+            patch(setup, "done", return_value=False)
+            patch(setup, "whole_shard", return_value=True)
+            patch(setup, "llama_override", return_value=None)
+            for name in ("pip_install", "check_shards", "verify_sha256", "run", "write_run_script"):
+                patch(setup, name)
+            (root / "packs" / ("qwen4-" + model.lower())).mkdir(parents=True)
+            write = patch(setup, "write_config")
+            self.assertEqual(M.main(["--family", "qwen4", "--model", model, "--gguf-dir", tmp,
+                                     "--yes", "--no-start"]), 0)
+            self.assertEqual(build.call_args.kwargs["shape"], "q4_lite")
+            cfg = write.call_args.args[1]
+            args = cfg["args"]
+            self.assertEqual(cfg["drafting"], "off")
+            self.assertNotIn("--mtp", args)
+            self.assertNotIn("--vision", args)
+            for flag in ("--native", "--ple-gguf"):
+                self.assertEqual(args[args.index(flag) + 1], str(shard))
+            self.assertEqual(Path(args[args.index("--expert-profile") + 1]).name, "expert-profile-40x256.bin")
+
     def test_native_families_keep_assets_and_saved_identity(self):
         import json
         from contextlib import ExitStack

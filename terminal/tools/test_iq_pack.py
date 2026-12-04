@@ -53,6 +53,28 @@ def write_gguf(path, tensors, split=None, arch=True):
 
 class CompatibilityTests(unittest.TestCase):
     setUpClass = require_gguf_py(unittest.TestCase)
+    def test_qwen4_fused_rows_keep_byte_offsets_and_skip_draft(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "q4.gguf"
+            w = GGUFWriter(p, "qwen4exp")
+            for key, value in (("block_count", 41), ("nextn_predict_layers", 1),
+                               ("ssm.inner_size", 2), ("hyper_connection.count", 1)):
+                w.add_uint32("qwen4exp." + key, value)
+            rows = np.arange(128, dtype=np.float32).reshape(4, 32)
+            for name in ("attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject", "hc_ffn_down_inject"):
+                w.add_tensor("blk.0." + name + ".weight", rows)
+            w.add_tensor("blk.40.nextn.hnorm.weight", rows)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+            model = iq_pack.Model(p)
+            self.assertEqual(len(model.where), 8)
+            for first, second, cut in (("attn_qkv", "attn_gate", 2), ("ssm_beta", "ssm_alpha", 2),
+                                       ("hc_attn_down", "hc_attn_inject", 3), ("hc_ffn_down", "hc_ffn_inject", 3)):
+                self.assertEqual(model.bytes("blk.0." + first + ".weight").tobytes(), rows[:cut].tobytes())
+                self.assertEqual(model.bytes("blk.0." + second + ".weight").tobytes(), rows[cut:].tobytes())
+
     def test_bf16_halfway_rounds_to_even(self):
         values = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000], dtype=np.uint32)
         got = np.frombuffer(iq_pack.bf16_bytes(values.view(np.uint8), "F32"), dtype=np.uint16)

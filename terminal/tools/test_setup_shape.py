@@ -96,6 +96,24 @@ class EngineStep(base.Base):
         feed_models.apply(self.setup, base.parsed(clean(shaped())), None)
         self.addCleanup(self.setup.SHAPE_ENGINE.clear)
 
+    def test_atomic_qwen4_build_selects_geometry_and_keeps_source_version(self):
+        src = self.root / "src"
+        build = src / "build-q4_lite"
+        build.mkdir(parents=True)
+        (src / "CMakeLists.txt").write_text("project(strata VERSION 1.2.3)")
+        exe = shape_engine.exe_name("q4_lite")
+        (build / exe).write_bytes(b"test")
+        with mock.patch.object(self.setup, "engine_src", return_value=src), \
+                mock.patch.object(self.setup, "home", return_value=self.root), \
+                mock.patch.object(self.setup.shutil, "which", side_effect=lambda name: name), \
+                mock.patch.object(self.setup, "run") as run:
+            folder = self.setup.build_shape_engine("q4_lite", {}, False)
+        self.assertIn("-DSTRATA_GEOMETRY=q4_lite", run.call_args_list[0].args[0])
+        self.assertIn("strata", run.call_args_list[1].args[0])
+        self.assertEqual(folder, self.root / "engine-q4_lite")
+        self.assertTrue((folder / exe).is_file())
+        self.assertEqual(json.loads((folder / "BUILD.json").read_text())["version"], "1.2.3")
+
     def test_the_run_config_names_the_shape_engine_only_for_a_model_of_that_shape(self):
         self.assertEqual(self.setup.engine_exe(Path("engine")), "component:strata-engine" if self.setup.CONTROL else str(Path("engine") / self.setup.EXE))
         self.setup.SHAPE_ENGINE["shape"] = "q4_lite"

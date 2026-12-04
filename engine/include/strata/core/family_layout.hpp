@@ -73,6 +73,9 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        // The architecture guard already validated this count. The embedded
+        // draft is unused by the qwen4exp runtime and has no compiled kernels.
+        if (const auto* draft = meta.get(p + "nextn_predict_layers")) block_count -= (int64_t) draft->u;
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);

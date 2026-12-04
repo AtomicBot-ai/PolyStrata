@@ -88,6 +88,7 @@ def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=pri
     try:
         meta = GGUFFile(first_shard).metadata
         n_layer = next(int(v) for k, v in meta.items() if k.endswith(".block_count"))
+        n_layer -= int(meta.get("qwen4exp.nextn_predict_layers", 0))
         n_expert = next(int(v) for k, v in meta.items() if k.endswith(".expert_count"))
         blob = Path(shipped).read_bytes()[:24]
         _ver, have_l, have_e, _slots, _n = struct.unpack_from("<5I", blob, 4)
@@ -213,7 +214,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     warn = lib.warn
     # ---- the moved lines (unchanged)
     profile = ROOT / "data" / fam.get("profile", "expert-profile.bin")
-    if fam.get("feed") and shards:
+    if (fam.get("feed") or fam.get("shape")) and shards:
         profile = neutral_profile_if_other_shape(profile, shards[0], pack, GGUFFile, say)       # a feed model of another shape than the shipped profile's
     args = [*model_args,
             "--expert-profile", str(profile), "--expert-cache", "auto",
@@ -542,8 +543,11 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             removed = draft_layer.apply(cfg)
             if getattr(a, "feed_no_drafter", False):
                 cfg["drafting"] = "off"                # a feed model with no draft layer (its entry says drafter: none): no drafter at any start, Auto or not
-            ok("the draft layer (MTP) is off for this model" + (f" ({' '.join(removed)} left out)" if removed else "") +
-               ": less graphics memory and RAM, slower words per second. `--mtp on` turns it back on")
+            if family == "qwen4":
+                ok("Qwen4 uses the main model only. Its embedded draft layer is not enabled.")
+            else:
+                ok("the draft layer (MTP) is off for this model" + (f" ({' '.join(removed)} left out)" if removed else "") +
+                   ": less graphics memory and RAM, slower words per second. `--mtp on` turns it back on")
         else:
             cfg["mtp"] = True                          # explicit, so carry_over does not bring an earlier false back
             ok("the draft layer (MTP) is on")

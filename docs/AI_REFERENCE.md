@@ -32,6 +32,7 @@ The installer's `--family` names (`START-HERE.bat --help`). Each model's sizes, 
 | DeepSeek V4 Flash | `strata-poly` | `deepseek` | [deepseek.md](models/deepseek.md) |
 | LFM2.5-24B-A2B | `strata-poly` | `lfm25` | [lfm25.md](models/lfm25.md) |
 | Flint 40B-A2.5B | `strata-poly` | `flint` | [flint.md](models/flint.md) |
+| Qwen4-35B-A3B (experimental, text only, source build) | `strata` | `qwen4` | [qwen4.md](models/qwen4.md) |
 | Qwen3.6-35B-A3B | `strata-poly` | `qwen36` | [qwen36.md](models/qwen36.md) |
 | Clover-35B-A3B-Preview | `strata-poly` | `clover` | [clover.md](models/clover.md) |
 | Ornith 1.5 | `strata-poly` | `ornith` | [ornith.md](models/ornith.md) |
@@ -83,6 +84,7 @@ models of `strata-poly` are in the README's "Which model should I pick?" table a
 | Qwen3.8-Flash-Next | Swift 1.5 / UkisAI | `swift` | IQ2_XS, IQ3_XXS, IQ3_S; a fine-tune, not just a quantization |
 | Qwen3.8-Flash-Next | NVFP4 | `nvfp4` | NVFP4, NVFP4-NVIDIA, NVFP4-QAD; NVIDIA only |
 | Qwen3.8-Flash-Next | OrcaRouter Uncensored | Manual conversion | IQ3_XXS; not an installer menu choice ([ORCA.md](ORCA.md)) |
+| Qwen4-35B-A3B | AtomicChat | `qwen4` | [Seven AD sizes and Q8_0](models/qwen4.md) |
 | Qwen3.6-35B-A3B | Unsloth, on `strata-poly` | `qwen36` | UD-Q3_K_M, UD-Q2_K_XL, UD-Q4_K_M |
 | Qwen3.6-35B-A3B | Unsloth, on the Strata project's engine | `qwen36-strata` | UD-Q4_K_XL, UD-Q6_K_XL, Q8_0 |
 

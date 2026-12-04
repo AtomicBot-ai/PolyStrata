@@ -418,9 +418,17 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q35, ["a\u0301", "-"])
         self.assertEqual(q2, ["a", "\u0301-"])
 
+    def test_qwen4_uses_qwen35_pieces_but_prefers_whole_vocabulary_entries(self):
+        tokens = ["a", "b", "ab"]
+        q4 = ST.Tokenizer(tokens, [], None, "qwen4")
+        q35 = ST.Tokenizer(tokens, [], None, "qwen35")
+        self.assertEqual(q4._split("á-123"), q35._split("á-123"))
+        self.assertEqual(q4.encode("ab"), [2])
+        self.assertEqual(q35.encode("ab"), [0, 1])
+
     def test_unknown_types_are_refused_with_the_name(self):
         self.assertEqual(ST.pre_tokenizer_kind("joyai-llm"), "poly")     # PolyStrata: DeepSeek V4 Flash's, split by its own rule
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
+        for p in ("qwen3", "unknown-pre", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -435,7 +443,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "unknown-pre")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:

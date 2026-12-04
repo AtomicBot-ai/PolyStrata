@@ -35,6 +35,7 @@ with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
   only to companies with less than 10 million dollars of yearly revenue.
 - **[Flint 40B-A2.5B](docs/models/flint.md)** by Recursive, made for coding agents: a file of 18 to 42 GB. Most of its layers
   look back only 513 tokens, so a long conversation takes little VRAM: a 128K context takes 2.6 GB more than 32K.
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)**, experimental text support for AtomicChat GGUF files from a source build.
 - **[Qwen3.6-35B-A3B](docs/models/qwen36.md)**, a file of 13 to 23 GB. It also reads pictures.
 - **[Groot 19B-A3B 261023](docs/models/groot.md)**, experimental setup integration for three of Bartowski's quantizations,
   Q4_K_M, Q6_K and Q8_0 (12.5 to 20.2 GB), with MTP and an optional image projector. Q4_K_M text has run on an

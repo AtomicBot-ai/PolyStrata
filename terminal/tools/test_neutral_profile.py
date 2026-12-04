@@ -19,6 +19,13 @@ class Fake:
 
 
 class NeutralProfile(unittest.TestCase):
+    def test_qwen4_excludes_embedded_draft_from_expert_slots(self):
+        model = Fake(41, 256)
+        model.metadata["qwen4exp.nextn_predict_layers"] = 1
+        with tempfile.TemporaryDirectory() as d:
+            out = setup_config.neutral_profile_if_other_shape(ROOT / "data/expert-profile.bin", "x", d, model)
+            self.assertEqual(struct.unpack_from("<5I", out.read_bytes(), 4), (1, 40, 256, 10240, 10240))
+
     def test_the_shipped_shape_keeps_the_shipped_profile(self):
         shipped = ROOT / "data" / "expert-profile.bin"
         with tempfile.TemporaryDirectory() as d:

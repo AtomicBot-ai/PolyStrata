@@ -178,6 +178,12 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
     shexp = _int_key(md, p + "expert_shared_feed_forward_length", False, g.n_ff, problems)
     if problems:
         return g, problems
+    blocks = g.n_layers
+    if arch == "qwen4exp":
+        try:
+            g.n_layers = G.qwen4_trunk_layers(md)
+        except ValueError as exc:
+            return g, [str(exc)]
     if vlen != g.head_dim:
         problems.append("%sattention.value_length = %d and attention.key_length = %d: the attention kernels use one head width for both"
                         % (p, vlen, g.head_dim))
@@ -206,11 +212,11 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         problems.append("%srope.dimension_count = %d is not an even slice of the head widths" % (p, g.n_rot))
     ratios = md.get(p + "attention.compress_ratios")
     if ratios is not None:
-        if not isinstance(ratios, list) or len(ratios) != g.n_layers:
-            problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, g.n_layers))
-        elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
+        if not isinstance(ratios, list) or len(ratios) != blocks:
+            problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, blocks))
+        elif any(ratios[:g.n_layers]):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
-            for l, r in enumerate(ratios):
+            for l, r in enumerate(ratios[:g.n_layers]):
                 if (r != 0) != g.is_qsa(l) or r < 0 or (block and r and r != block):
                     problems.append("%sattention.compress_ratios[%d] = %d, but full_attention_interval = %d makes layer %d %s"
                                     % (p, l, r, g.qsa_interval, l, "full attention" if g.is_qsa(l) else "linear attention"))
@@ -374,7 +380,7 @@ BACKEND_LISTS = {
     # src/kernels/cuda/iq_kernels.cu: STRATA_GU_FMTS / STRATA_D_FMTS (STRATA_Q6K_EXPERTS=ON, the default) and is_iq().  The HIP
     # build compiles this same file: AMD gfx11 / gfx12 / gfx1151 differ in kernel modes and speed, not in this list.
     "cuda": {"gu": {16, 17, 18, 20, 21, 22, 23, 29, 19, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149},
-             "down": {18, 20, 21, 23, 42, 19, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149},
+             "down": {18, 20, 21, 22, 23, 42, 19, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149},
              "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 19, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
              "mmvq": MMVQ | {10, 39, 40, 19},        # PolyStrata: Q2_K, MXFP4, NVFP4 and IQ1_S too (strata-poly's models)
              "embed_extra": {30, 14}},
@@ -385,7 +391,7 @@ BACKEND_LISTS = {
              "mmvq": MMVQ | {40}, "embed_extra": {30}},
     # metal/src/engine/iq_host.cpp (host helpers; the kernels are mac-kern's, metal/src/engine/window.cpp: not audited)
     "metal": {"gu": {16, 17, 18, 21, 22, 23, 29, 12, 13, 14, 42, 144, 145, 147, 148, 149, 8, 40},    # 40: PolyStrata, NVFP4 from a ready pack
-              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 40},
+              "down": {18, 22, 23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 40},
               "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
               "mmvq": MMVQ, "embed_extra": {30}},
 }
@@ -808,7 +814,14 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
         if fam not in order:
             continue
         g, problems = (geometry_qwen4 if fam == "qwen4exp" else geometry_qwen35)(md, arch, ntok)
-        layout = check_layout(names, g, complete=(fam == "qwen35moe")) if not problems else None
+        layout_names = names
+        if arch == "qwen4exp" and not problems:
+            try:
+                tlist = [(v.name, list(v.shape), v.type_id) for f in files for t in f.tensors for v in G.qwen4_views(t, md)]
+                layout_names = {name: shape for name, shape, _ in tlist}
+            except (KeyError, ValueError) as exc:
+                problems.append(str(exc))
+        layout = check_layout(layout_names, g, complete=(fam == "qwen35moe")) if not problems else None
         cand.append((fam, g, problems, layout))
     best = None
     if cand:

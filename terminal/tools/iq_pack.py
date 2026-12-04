@@ -160,6 +160,7 @@ class Model:
         self.files = [G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
+        meta = self.files[0].metadata
         self.where = {}
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
@@ -167,9 +168,10 @@ class Model:
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
                     raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
-                if t.name in self.where:
-                    raise ValueError(f"{p.name}: duplicate tensor {t.name}")
-                self.where[t.name] = (g, t, mm, p)
+                for view in G.qwen4_views(t, meta):
+                    if view.name in self.where:
+                        raise ValueError(f"{p.name}: duplicate tensor {view.name}")
+                    self.where[view.name] = (g, view, mm, p)
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]

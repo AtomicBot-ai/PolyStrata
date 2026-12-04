@@ -8,6 +8,8 @@
 //
 // `gguf_geometry_test --real SHARD1`: the geometry a real model's metadata shard declares, and the verdict.
 #include "gguf_fixture.hpp"
+#include "strata/core/family_layout.hpp"
+#include "strata/artifact/dequant.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -159,6 +161,33 @@ int main(int argc, char** argv) {
     std::printf("gguf_geometry_test\n");
     TempDir d;
     const std::string p = "qwen4exp.";
+    {
+        // A trailing draft has its own full attention, outside the trunk cadence.
+        auto kv = full_keys();
+        auto count = fixture::u32(p + "block_count", 49);
+        auto compression = ratios(48, 4, 4);
+        compression.push_back(4);
+        auto cr = fixture::u32s(p + "attention.compress_ratios", compression);
+        kv = with(with(kv, count.key, &count), cr.key, &cr);
+        kv.push_back(fixture::u32(p + "nextn_predict_layers", 1));
+        const auto path = d.path / "draft.gguf";
+        fixture::write(path, kv, {{"blk.0.ssm_beta_alpha.weight", {2560, 96}, 8},
+                                  {"blk.48.nextn.hnorm.weight", {32}, 0}});
+        const strata::GgufFile f(path.string());
+        ModelGeometry g;
+        int64_t top = 0;
+        std::string why;
+        check(strata::core::geometry_from_gguf(f, g, top, why) && g.n_layers == 48 &&
+              strata::core::compiled_geometry_mismatch(g).empty(), "embedded draft excluded from runtime geometry");
+        const auto* beta = f.find("blk.0.ssm_beta.weight");
+        const auto* alpha = f.find("blk.0.ssm_alpha.weight");
+        check(beta && alpha && beta->shape[1] == 48 && alpha->offset == beta->offset + 48 * 80 * 34 &&
+              !f.find("blk.48.nextn.hnorm.weight"), "Q8_0 fused views use block bytes and omit the draft");
+        uint8_t block[20] = {0, 0x38, 0, 0xbc, 0xf2}; // scale 0.5, minimum -1
+        float row[32];
+        strata::dequantize_q4_1(block, row);
+        check(row[0] == 0 && row[16] == 6.5f && row[1] == -1, "Q4_1 PLE scale, minimum and nibble order");
+    }
     {
         const Result r = run(d.path, full_keys());
         ModelGeometry want = strata::core::kCompiledGeometry;
