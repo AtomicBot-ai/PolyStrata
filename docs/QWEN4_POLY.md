@@ -41,12 +41,81 @@ recurrent state and scratch space. The port uses FP16 attention KV. On Metal, Po
 layers. It still computes the position-dependent PLE lookup and attention for each request.
 Use `--no-graphs` to disable replay or `--no-metal-optimize` to disable the specialized path.
 
-### Experimental CUDA replay
+### MSI CUDA measurements and defaults
+
+See [the MSI results](qwen4-msi.csv) for the RTX 5090 Laptop (24 GiB VRAM,
+32 GiB system RAM, Windows). These switches apply only to Qwen4 in strata-poly.
+The q4_lite CUDA build detects a Q5_K stream mixer in layer zero, as in
+AtomicChat IQ2_XS. It defaults to BF16 expansion, graph replay and attention
+replay for that layout. The extra dense memory can leave fewer expert slots
+on smaller GPUs. Set `STRATA_POLY_QWEN4_CUDA_MIX=1` to keep the smaller packed
+weights with replay, or set all three switches to 0 for the original path.
+Other layouts, including IQ3_S and Compact, default to all three switches off.
+MTP still needs explicit selection. Set overrides before starting the engine.
+
+* `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` enables the original replay experiment below.
+* Add `STRATA_POLY_QWEN4_CUDA_ATTN=1` to replay attention while the query sees
+  every completed group. The index kernels read the live position on the GPU
+  and keep building summaries. A window reaching position 2052 falls back to
+  ordinary sparse selection. Host PLE and ring KV attention stay outside replay.
+  `--no-graphs` disables both replay switches.
+* `STRATA_POLY_QWEN4_CUDA_MIX=1` uses Strata's fused stream mixer for compatible
+  Q8 projections on one or two rows in a q4_lite build. It reads the GGUF blocks
+  directly. This changes arithmetic. On IQ3 the first 67 output IDs matched
+  the original replay run, then the replies differed. On IQ2 the Q5_K projections
+  instead share one quantization of their input. All 128 IQ2 IDs matched on this prompt.
+* `STRATA_POLY_QWEN4_CUDA_MIX=bf16` additionally expands Q5_K mixers at load
+  for Strata's BF16 kernels. Poly budgets this before placing experts. For IQ2
+  this adds about 423 MiB of dense weights, calculated from the GGUF shapes.
+  With MTP, decode rose from 150.90 to 163.47 tokens/s, but TTFT rose from
+  78.49 to 103.84 ms. The ninth output token changed. Use `--compare bf16`
+  to measure this option against the original replay.
+
+The CSV uses the first 43-token example in `tools/bench/qwen4_metal.py`, greedy
+sampling and three 128-token replies after warmup. Each request read all 43 tokens.
+TTFT measures native request to first streamed token. Decode counts the remaining
+127 tokens between the first and last. Both columns are medians. Load time, HTTP
+and tokenization are excluded. Accepted and offered guesses are totals.
+Distinct replies count different token sequences among those three runs.
+The IQ2 default rows are a separate check with all three environment variables
+unset. All six replies matched the explicit BF16 runs. With the optimized IQ3
+settings the MTP replies matched the replies without MTP on this prompt.
+This does not measure general answer quality.
+
+Both engines used 2048 context positions, the same AtomicChat AD files and
+PLE held in RAM. Strata used its native packs, resident experts and a two-token
+window without a draft model. Poly used FP16 KV, prompt batches of 64, a 512 MiB
+VRAM reserve and automatic expert placement. All IQ2 and IQ3 expert calls ran on
+the GPU. Compact needed CPU experts too. We requested `--lock-experts` for the
+optimized Compact runs. The OS can limit locking. The baseline allowed mapped
+CPU experts. Compact replies varied even within a single configuration.
+
+To compare the original replay with both changes, save the first example's IDs
+as space-separated numbers. Use a new output directory each time.
+
+```sh
+python tools/bench/qwen4_cuda.py EXE GGUF IDS OUT --compare both --resident --context 2048 --prompt-batch 64 --vram-reserve 512
+```
+
+Use `--compare attention` to leave the mixer unchanged. For the sparse transition
+and live resize check on IQ3, use context 4096 and append
+`--mtp-only --boundary LONG_IDS --reserve 10000`. LONG_IDS contains the 8192-token
+example. The check starts generation at 2036 tokens and compares 48 output IDs.
+Choose the reserve for the card. It must force some expert calls onto the CPU.
+
+On this separate IQ3 MTP check, attention replay alone raised median decode
+from 144.42 to 165.94 tokens/s. TTFT was 79.36 and 78.28 ms. All three short
+replies and the 48 tokens across the sparse cutoff matched. With the reserve,
+the cache shrank from 10496 to 6899 slots. The hybrid reply changed. After
+restoring all slots, Poly reused 2035 tokens and reproduced the first 16 IDs
+of the original long-prompt reply. This checks those inputs only.
+
+### Earlier CUDA replay measurements on Compact
 
 Set `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` before starting the engine to record and
-replay fixed recurrent layers. The experiment is off by default. `--no-graphs`
-still disables it. Layer 1 reads token history on the host. Sparse attention
-takes a changing position. Both stay outside layer replay. Poly still places
+replay fixed recurrent layers on Compact. This is off by default for Compact. `--no-graphs`
+still disables it. Layer 1 reads token history on the host. It stays outside layer replay.
+Attention also stays outside replay unless the optional attention switch is on. Poly still places
 experts, grows KV and resizes the cache during use.
 
 On Windows with AD-Q4_K_M-Compact, FP16 KV, mmap PLE and automatic expert placement,
@@ -60,7 +129,7 @@ Each reply generated 128 tokens. Median streamed decode rates in tokens/s:
 
 These are throughput observations. Greedy outputs differed. Even with replay off
 and the same 8500 experts fixed on the 5090, repeated replies diverged. Exact
-replay parity remains unverified. Keep the experiment off for normal use.
+replay parity on Compact remains unverified.
 
 In separate runs with replay on, median time to the first token without and with
 MTP was 261 and 298 ms on the 5090 (8500 fixed slots), and 260 and 265 ms on the

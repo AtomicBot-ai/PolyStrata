@@ -67,6 +67,8 @@ class Qwen4 final : public Qwen35 {
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
     void mix(const Mix&, float*, int, float*, const float* add = nullptr);
     void gather_row(int32_t, const float*, float*);
+    bool replay_head(int il, int n) const override;
+    bool cuda_attention_ = false, cuda_mix_ = false, expand_mix_ = false;
     bool prepared_ = false;
     void ple(int);
 };

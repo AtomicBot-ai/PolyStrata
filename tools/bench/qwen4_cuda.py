@@ -52,21 +52,24 @@ def resize(p, reserve):
     return int(dict(x.split("=", 1) for x in fields[1:] if "=" in x)["expert_slots"])
 
 
-def run(a, mtp, graphs, prompt):
-    tag = f"mtp{mtp}-graphs{graphs}"
+def run(a, mtp, candidate, prompt):
+    # Compare replay itself, or keep replay enabled and isolate Qwen4 changes.
+    attention = candidate and a.compare != "graphs"
+    mix = {"both": "1", "bf16": "bf16"}.get(a.compare, "0") if candidate else "0"
+    tag = f"mtp{mtp}-{a.compare}{candidate}"
     cmd = [
         a.exe,
         "--serve",
         "--model",
         a.model,
         "--max-context",
-        "9216",
+        str(a.context),
         "--kv",
         "fp16",
         "--lookup",
         "0",
         "--ple-io",
-        "mmap",
+        "ram" if a.resident else "mmap",
         "--conversation-cache-mib",
         "512",
         "--conversation-cache-min-tokens",
@@ -77,7 +80,16 @@ def run(a, mtp, graphs, prompt):
     ]
     if a.prompt_batch:
         cmd.extend(["--prompt-batch", str(a.prompt_batch)])
-    env = dict(os.environ, STRATA_POLY_QWEN4_CUDA_GRAPHS=str(graphs))
+    if a.resident:
+        cmd.extend(["--ram-experts-mib", "-1", "--lock-experts"])
+    if a.vram_reserve is not None:
+        cmd.extend(["--vram-reserve-mib", str(a.vram_reserve)])
+    env = dict(
+        os.environ,
+        STRATA_POLY_QWEN4_CUDA_GRAPHS=str(int(candidate or a.compare != "graphs")),
+        STRATA_POLY_QWEN4_CUDA_ATTN=str(int(attention)),
+        STRATA_POLY_QWEN4_CUDA_MIX=mix,
+    )
     with (
         (a.out / (tag + ".log")).open("x") as log,
         subprocess.Popen(
@@ -91,13 +103,20 @@ def run(a, mtp, graphs, prompt):
     ):
         try:
             response(p, "READY")
-            generate(p, prompt, 12)
+            generate(p, prompt, 12 if a.compare == "graphs" else 16)
             samples = []
             # The minimum parking length excludes the short timing requests.
             for i in range(a.samples):
-                generate(p, [str(42 + i), "43"], 4)
+                if a.compare == "graphs":
+                    generate(p, [str(42 + i), "43"], 4)
+                else:
+                    generate(p, ["42", "43"], 3)
                 row = generate(p, prompt, 128)
-                if row["reused"] or (mtp and not row["offered"]):
+                if (
+                    row["reused"]
+                    or len(row["ids"]) != 128
+                    or (mtp and not row["offered"])
+                ):
                     raise RuntimeError(
                         f"unexpected prompt reuse or inactive MTP: {row}"
                     )
@@ -112,9 +131,18 @@ def run(a, mtp, graphs, prompt):
                 statistics.median(r["ttft_ms"] for r in samples),
                 flush=True,
             )
-            if graphs and mtp and a.reserve:
-                parked = prompt * max(6, 2 + 129 // len(prompt))
-                generate(p, parked, 16)
+            boundary = None
+            if a.boundary:
+                # Enter sparse selection during decode, after replaying index
+                # writes. A prefill beyond the cutoff would miss stale positions.
+                boundary = generate(p, a.boundary, 48)
+                if len(boundary["ids"]) != 48 or (mtp and not boundary["offered"]):
+                    raise RuntimeError("boundary request ended early or did not draft")
+                (a.out / (tag + "-boundary.json")).write_text(json.dumps(boundary))
+            if candidate and mtp and a.reserve:
+                parked = a.boundary or prompt * max(6, 2 + 129 // len(prompt))
+                if not boundary:
+                    generate(p, parked, 16)
                 generate(p, ["42", "43"], 4)
                 small = resize(p, a.reserve)
                 hybrid = generate(p, parked, 16)
@@ -122,6 +150,12 @@ def run(a, mtp, graphs, prompt):
                 restored = resize(p, "")
                 again = generate(p, parked, 16)
                 print("resize", small, restored, hybrid, again, flush=True)
+                if boundary:
+                    print(
+                        "restored first 16 IDs match",
+                        again["ids"] == boundary["ids"][:16],
+                        flush=True,
+                    )
                 if not (
                     small < restored
                     and hybrid["gpu"] < hybrid["total"]
@@ -130,7 +164,7 @@ def run(a, mtp, graphs, prompt):
                     raise RuntimeError(
                         "cache shrink, CPU fallback, parked reuse or growth missing"
                     )
-            return samples
+            return samples, boundary
         finally:
             if p.poll() is None:
                 print("QUIT", file=p.stdin, flush=True)
@@ -145,21 +179,54 @@ if __name__ == "__main__":
     ap.add_argument("--samples", type=int, default=3)
     ap.add_argument("--prompt-batch", type=int)
     ap.add_argument(
+        "--compare",
+        choices=("graphs", "attention", "both", "bf16"),
+        default="graphs",
+        help="compare graphs against direct execution, or attention, both, or BF16 against graphs",
+    )
+    ap.add_argument(
+        "--resident",
+        action="store_true",
+        help="lock PLE and request locked CPU experts",
+    )
+    ap.add_argument(
+        "--boundary",
+        type=Path,
+        help="use the first 2036 IDs from this file to cross the sparse cutoff",
+    )
+    ap.add_argument("--mtp-only", action="store_true")
+    ap.add_argument("--context", type=int, default=9216)
+    ap.add_argument("--vram-reserve", type=int, help="initial reserve in MiB")
+    ap.add_argument(
         "--reserve",
         type=int,
         help="exercise live resizing with this VRAM reserve in MiB",
     )
     a = ap.parse_args()
     prompt = a.ids.read_text().split()
+    if a.boundary:
+        a.boundary = a.boundary.read_text().split()[:2036]
+        if len(a.boundary) != 2036 or a.context < 2084:
+            ap.error(
+                "boundary check needs 2036 IDs and at least 2084 context positions"
+            )
     fixed = bool(os.getenv("STRATA_GPU_EXPERTS"))
     if not prompt or len(prompt) > 1500:
         ap.error("supply 1 to 1500 prompt token IDs")
+    if len(prompt) + 128 > a.context or (
+        a.reserve and len(prompt) * max(6, 2 + 129 // len(prompt)) + 16 > a.context
+    ):
+        ap.error("context too small for the requested measurement")
     if a.samples < 1 or (a.reserve and fixed):
         ap.error("use positive samples and a dynamic cache for resizing")
     a.out.mkdir()
     failed = False
-    for mtp in (0, 1):
-        base, replay = [run(a, mtp, g, prompt) for g in (0, 1)]
+    for mtp in (1,) if a.mtp_only else (0, 1):
+        (base, before), (replay, after) = [run(a, mtp, g, prompt) for g in (0, 1)]
+        if before:
+            same = before["ids"] == after["ids"]
+            print("matching sparse boundary IDs", same, flush=True)
+            failed |= not same
         matches = [x["ids"] == y["ids"] for x, y in zip(base, replay)]
         print("matching greedy IDs", matches, flush=True)
         stable = [
@@ -170,5 +237,5 @@ if __name__ == "__main__":
         failed |= fixed and (not all(matches) or not all(stable))
     if failed:
         raise SystemExit(
-            "fixed-cache outputs differ; inspect repeatability and the cache hashes in the logs"
+            "outputs differ; inspect repeatability, placement and boundary results"
         )

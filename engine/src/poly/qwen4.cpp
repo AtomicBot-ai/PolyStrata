@@ -7,6 +7,9 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/quant/types.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "strata/kernels/fused_gr.hpp"
+#endif
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
@@ -38,10 +41,25 @@ void Qwen4::load_geometry() {
 #elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
 #else
-    // Only fixed GDN layers are replayable. PLE reads host history and sparse
-    // attention takes the current position by value on every launch.
-    const char* replay = std::getenv("STRATA_POLY_QWEN4_CUDA_GRAPHS");
-    opt_.graphs = opt_.graphs && replay && std::strcmp(replay, "1") == 0;
+    // PLE reads host history. Sparse selection takes the position by value.
+    // Select by the actual mixer format, including renamed AtomicChat files.
+    // Keep the measured replay path with IQ2 unless explicitly disabled.
+    const auto* down = gg_->find("blk.0.hc_attn_down.weight");
+    const bool compatible = kernels::fused_gr_supported(E, 4, 256);
+    const bool q5_mix = compatible && down && down->type == uint32_t(quant::Type::Q5_K);
+    const auto enabled = [q5_mix](const char* name) {
+        const char* value = std::getenv(name);
+        return value ? std::strcmp(value, "1") == 0 : q5_mix;
+    };
+    opt_.graphs = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_GRAPHS");
+    cuda_attention_ = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_ATTN");
+    const char* mix = std::getenv("STRATA_POLY_QWEN4_CUDA_MIX");
+    expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix;
+    cuda_mix_ = expand_mix_ || (mix && std::strcmp(mix, "1") == 0);
+    if (q5_mix)
+        std::fprintf(stderr, "strata-poly: Qwen4 Q5_K mixers %s, graphs %s, attention replay %s\n",
+                     expand_mix_ ? "expanded to BF16" : "packed", opt_.graphs ? "on" : "off",
+                     cuda_attention_ ? "on" : "off");
 #endif
     Qwen35::load_geometry();
     if (opt_.draft && !draft_)
@@ -141,10 +159,14 @@ void Qwen4::load_layer(int il) {
     };
     auto load = [&](Mix& m, const std::string& prefix, bool inject) {
         m.norm = get(prefix + "norm", H);
-        m.down = get(prefix + "down", H, 256, kAnyMat);
-        m.up = get(prefix + "up", 256, H, kAnyMat);
+        // Charge the expanded IQ2 mixers to the dense arena in both passes,
+        // before Poly decides how many expert slots fit. Keep only one copy.
+        const auto* down = expand_mix_ ? gg_->find(prefix + "down.weight") : nullptr;
+        const Want format = down && down->type == uint32_t(quant::Type::Q5_K) ? kFloatMat : kAnyMat;
+        m.down = get(prefix + "down", H, 256, format);
+        m.up = get(prefix + "up", 256, H, format);
         if (inject)
-            m.inject = get(prefix + "inject", H, 4, kAnyMat);
+            m.inject = get(prefix + "inject", H, 4, format);
     };
     load(mixes_[il].attention, blk(il, "hc_attn_"), true);
     load(mixes_[il].ffn, blk(il, "hc_ffn_"), true);
@@ -270,10 +292,49 @@ void Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
 #endif
     if (add)
         q4_run(st_, 4 * n, {{r, inject_, add}, Q4Op::Inject, n});
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // Strata's Q8 mixer accepts the original GGUF blocks. Apply the previous
+    // injection above because Poly reuses its four outputs for the next half.
+    const bool packed = m.down.type == q8;
+    if (cuda_mix_ && n <= 2 && (packed || m.down.type == uint32_t(quant::Type::BF16)) &&
+        m.up.type == m.down.type && (!m.inject.p || m.inject.type == m.down.type) && m.down.scale == 1 && m.up.scale == 1 &&
+        m.inject.scale == 1 && kernels::fused_gr_supported(E, 4, 256)) {
+        kernels::FusedGrArgs args[2]{};
+        for (int i = 0; i < n; ++i) {
+            auto& a = args[i];
+            a.R = r + i * H;
+            a.w_norm = fp(m.norm);
+            if (packed) {
+                a.q8_down = static_cast<const uint8_t*>(m.down.p);
+                a.q8_up = static_cast<const uint8_t*>(m.up.p);
+                a.q8_inject = static_cast<const uint8_t*>(m.inject.p);
+            } else {
+                a.w_down = static_cast<const uint16_t*>(m.down.p);
+                a.w_up = static_cast<const uint16_t*>(m.up.p);
+            }
+            // Strata uses w_inject as the presence flag even for Q8. With
+            // q8_inject set, the kernel reads that pointer for the weights.
+            a.w_inject = static_cast<const uint16_t*>(m.inject.p);
+            a.lo = low_ + i * 256;
+            a.rs = gate_ + i * 4;
+            a.inject_out = inject_ + i * 4;
+            a.mixed = out + i * E;
+        }
+        kernels::fused_gr_read_multi(args, n, norm_, st_);
+        return;
+    }
+#endif
     q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, Q4Op::StreamNorm, n});
-    lin(m.down, norm_, low_, n);
+    // IQ2's Q5_K down and injection matrices consume the same activation.
+    void* shared = nullptr;
+    if (cuda_mix_ && n <= 2 && m.inject.p && m.down.type == uint32_t(quant::Type::Q5_K) &&
+        m.inject.type == m.down.type) {
+        shared = q8_;
+        kernels::native_quantize_q8_1(norm_, shared, n * H, 1, st_);
+    }
+    lin(m.down, norm_, low_, n, shared);
     if (m.inject.p)
-        lin(m.inject, norm_, inject_, n);
+        lin(m.inject, norm_, inject_, n, shared);
     q4_run(st_, n, {{low_}, Q4Op::LowSilu, n});
     lin(m.up, low_, gate_, n);
     q4_run(st_, n, {{norm_, gate_, out}, Q4Op::MixStreams, n});
@@ -509,14 +570,23 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
 }
 
+bool Qwen4::replay_head(int il, int n) const {
+    // Before the first discarded pool, Qwen35 attention already reads the
+    // position from the device. Keep the index current for later sparse queries.
+    return layers_[il].fixed || (cuda_attention_ && !blocks_[il].gdn && kv_ring() == 0 && pos_ + n <= 2052);
+}
+
 void Qwen4::sparse_attention(int il, int pos, int n) {
     auto& idx = index_[il];
     auto& b = blocks_[il];
     lin(idx.k, xn_, low_, n, xq_);
-    q4_run(st_, n, {{low_, idx.rows}, Q4Op::StoreIndex, n, pos});
+    const void* position = recording_ && cuda_attention_ ? at_ : nullptr;
+    q4_run(st_, n, {{low_, idx.rows, nullptr, nullptr, nullptr, position}, Q4Op::StoreIndex, n, pos});
     // Only a fourth key completes a pool. Keep storing every raw key for rollback.
-    if ((pos + n) / 4 != pos / 4)
-        q4_run(st_, n, {{idx.rows, fp(idx.kn)}, Q4Op::PoolIndex, n, pos, 0, theta_scale_});
+    // A recorded window can complete a pool on a later replay.
+    if (position || (pos + n) / 4 != pos / 4)
+        q4_run(st_, n,
+               {{idx.rows, fp(idx.kn), nullptr, nullptr, nullptr, position}, Q4Op::PoolIndex, n, pos, 0, theta_scale_});
     const int stride = pos + n, pools = (stride + 3) / 4;
     const bool sparse = stride > 2052;
 #if defined(STRATA_GPU_METAL)
