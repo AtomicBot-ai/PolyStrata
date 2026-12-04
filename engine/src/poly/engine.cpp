@@ -4729,8 +4729,16 @@ void Engine::load(const Options& o) {
             for (int t = 0; t < 8; ++t) pool_threads_.emplace_back([this] { pool_loop(); });
             pool_state_.reset(new std::atomic<uint8_t>[slots]);
             for (size_t s = 0; s < slots; ++s) pool_state_[s].store(0);
-            // the next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well
-            prefetch_k_ = 8;
+            // GPU routing hands actual misses to the bounded CPU pool. The
+            // speculative next-layer host router cannot run inside a CUDA graph.
+#if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            const char* replay = std::getenv("STRATA_POLY_QWEN4_POOL_REPLAY");
+            pool_bells_ = replay && std::strcmp(replay, "1") == 0 && opt_.qwen4_mtp && paired_bells() &&
+                          h_bell_ && !split_ && !ecard_ && !opt_.lock_experts && opt_.defer_rank < 0;
+            if (pool_bells_) std::fprintf(stderr, "Qwen4 CUDA: bounded expert pool replay enabled\n");
+#endif
+            // The ordinary host router prefetches the next layer's top eight.
+            prefetch_k_ = pool_bells_ ? 0 : 8;
             const size_t part = 16 * (size_t) n_expert_;   // a part's rows: up to 16
             if (!ahead_dev_) {
                 ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
@@ -6638,6 +6646,41 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
     }
 }
 
+// Both host routing and CUDA replay must finish outstanding reads before a
+// worker consumes a slot. Ready experts can run while the other reads complete.
+bool Engine::pool_queue_misses(const Layer& L, int il, const CpuExpert* host, int n, uint8_t* late) {
+    bool any_late = false;
+    for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+    for (int i = 0; i < n && pool_; ++i) {
+        const size_t v = pool_slot_of(il, host[i].gate);
+        late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
+        any_late = any_late || late[i];
+    }
+    return any_late;
+}
+
+// Retry a failed read once, then fall back to the mapping.
+void Engine::pool_wait(const Layer& L, int il, const CpuExpert& expert) {
+    const size_t v = pool_slot_of(il, expert.gate);
+    uint8_t st;
+    while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
+        if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
+            const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
+            PoolRead r{e, (int32_t) v, false};
+            pool_read(L, r);
+            if (!r.ok) {
+                uint8_t* p = pool_at(v);
+                std::memcpy(p, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                std::memcpy(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                std::memcpy(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+            }
+            pool_state_[v].store(0, std::memory_order_release);
+            break;
+        }
+        if (!pool_help()) std::this_thread::yield();
+    }
+}
+
 // Expert e of layer il's bytes in its pool_ slot, or nullptr: none, or still being read.
 const uint8_t* Engine::pool_has(int il, int e) const {
     const int32_t v = pool_ ? pool_of_[(size_t) il * n_expert_ + (size_t) e] : -1;
@@ -6961,34 +7004,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // The experts still being read (missed now, or read ahead and not there yet) are computed last, by
         // cpu_experts(), and the others meanwhile: read before them, a call's reads held its whole CPU part up.
         uint8_t late[kCpuRows * kMaxUsed];
-        bool any_late = false;
-        for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
-        for (int i = 0; i < n_host && pool_; ++i) {
-            const size_t v = pool_slot_of(il, host[i].gate);
-            late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
-            any_late = any_late || late[i];
-        }
-        // A read that failed is made once more by one of the waiting threads, then through the mapping.
-        const std::function<void(int)> wait = [&](int j) {
-            const size_t v = pool_slot_of(il, host[j].gate);
-            uint8_t st;
-            while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
-                if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
-                    const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
-                    PoolRead r{e, (int32_t) v, false};
-                    pool_read(L, r);
-                    if (!r.ok) {
-                        uint8_t* p = pool_at(v);
-                        std::memcpy(p, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                        std::memcpy(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-                        std::memcpy(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-                    }
-                    pool_state_[v].store(0, std::memory_order_release);
-                    break;
-                }
-                if (!pool_help()) std::this_thread::yield();
-            }
-        };
+        const bool any_late = pool_queue_misses(L, il, host, n_host, late);
+        const std::function<void(int)> wait = [&](int j) { pool_wait(L, il, host[j]); };
         // The launches go on a thread of their own: as a task of the CPU's first products, every one of those waited
         // for them.  `first` moves the buffers to the other half's rows while it runs, so this call's are taken now.
         const float* x = h_x_ + (size_t) at * e_row;
@@ -7640,7 +7657,7 @@ bool Engine::bell_on(int n) const {
 #else
     return (n == 1 || (n == 2 && windowed_ && paired_bells()) || (ecard_ && n >= 1 && n <= kCpuRows)) &&
            n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
-           !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
+           !card_far_ && (!pool_ || ecard_ || pool_bells_) && !split_ && !block_pass_ && !opt_.dump;
 #endif
 }
 
@@ -7832,8 +7849,14 @@ bool Engine::bell_job(uint32_t seq) {
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
         if (pool_) pool_take(L, il, host, n_host);
+        uint8_t late[kBellJobs];
+        const bool any_late = pool_ && pool_queue_misses(L, il, host, n_host, late);
+        std::function<void(int)> wait;
+        if (any_late) wait = [&](int j) { pool_wait(L, il, host[j]); };
         cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
-                    h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+                    h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr,
+                    any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
+        if (pool_) pool_reads_.clear();
         stats_.cpu_ms += ms_since(t0);
         stats_.cpu_experts += n_host;
         stats_.gpu_experts -= n_host;   // run() counted every pick of the token as the card's
@@ -9772,6 +9795,12 @@ void Engine::run(const int32_t* tokens, int n) {
     // shown it routes there (Layer::card).  With the doorbell (bells()) a token's misses go to this thread's
     // workers from inside the launches, which bell_serve() answers once they are all handed to the card.
     bell_ = bell_on(n);
+    // Do the same long-prompt handoff as moe(), before the GPU can be waiting
+    // for a host job. The pool size and pressure policy stay unchanged.
+    if (bell_ && pool_bells_ && prompt_rows_ >= 4096) {
+        rekeep();
+        pool_reseed();
+    }
     bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_;

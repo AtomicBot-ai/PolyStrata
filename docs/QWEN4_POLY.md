@@ -20,6 +20,74 @@ The local server accepts OpenAI chat requests at `/v1/chat/completions` and Anth
 `/v1/messages`. It serves one request at a time. Image input, external draft models, HIP and
 multiple GPUs are outside this port.
 
+## Experimental CUDA settings for small machines
+
+Tested on Windows with Qwen4-35B-A3B AD-IQ2_XS, an RTX 4070 Laptop with 8 GiB
+of VRAM and Windows booted with 16 GiB of RAM. Both switches below default to off.
+
+* `STRATA_POLY_QWEN4_PARALLEL_PLE=1` lets the CPU workers fetch the 16 independent
+  parts of a mapped embedding row together. It does not lock the table in RAM.
+* `STRATA_POLY_QWEN4_POOL_REPLAY=1` lets Qwen4 CUDA MTP replay work with a bounded
+  expert pool on one GPU. When the GPU needs a CPU expert, workers can compute
+  ready experts while the pool reads missing weights. The workers wait before
+  using each missing slot. The normal RAM budget and VRAM resizing still apply.
+  Look for `bounded expert pool replay enabled` at startup. With all experts
+  mapped or resident, the bounded path is unnecessary.
+
+Use a separate writable profile per model. The engine updates the counts after
+requests. If you already have a learned profile, keep it. For a fresh install,
+the optional helper runs four synthetic requests once and saves expert counts.
+It uses the AtomicChat Qwen4 tokenizer IDs. Keep an untouched copy if you want
+to compare builds from the same starting point.
+
+Example in PowerShell, with the CUDA runtime on PATH and the model path in
+`$model`. The last command starts the native stdin/stdout worker.
+
+```powershell
+$exe = ".\build\strata-poly.exe"
+python tools/bench/qwen4_seed_profile.py $exe $model iq2-seed.txt
+Copy-Item iq2-seed.txt iq2-live.txt
+$env:STRATA_Q80_ROWS1 = "1"
+$env:STRATA_EXP_MODE = "8"
+$env:STRATA_POLY_QWEN4_PARALLEL_PLE = "1"
+$env:STRATA_POLY_QWEN4_POOL_REPLAY = "1"
+& $exe --serve --model $model --expert-profile iq2-live.txt --ple-io mmap `
+  --qwen4-mtp --window 2 --lookup 0 --max-context 33792 --kv fp16 `
+  --vram-reserve-mib 512 --conversation-cache-mib 0
+```
+
+Omitting `--ram-experts-mib` keeps automatic budgeting. Adding
+`--ram-experts-mib -1` maps all CPU experts and can increase the working set.
+The OS can reclaim file pages. This mode still responds to memory pressure,
+but has no explicit expert RAM budget. A change in placement can change
+floating-point rounding, the generated continuation and MTP acceptance.
+
+For a targeted check, run `python tools/bench/qwen4_pool.py EXE GGUF IDS` with
+at least 127 space-separated token IDs. It checks live cache shrink and growth
+separately from token equality with fixed placement and GPU-only prompt experts.
+
+### Legion measurements
+
+One run per setting, RTX 4070 Laptop 8 GiB, i7-14700HX, 15.73 GiB visible
+to Windows, IQ2_XS, MTP, 128 generated tokens. Each process read the same
+2,048-token input followed by the same 32,768-token input with no prefix
+reuse. TTFT excludes model loading and tokenization. The long input repeats
+text. File cache state, generated tokens and MTP acceptance can vary.
+
+| Expert setting | Decode 2K / 32K (tokens/s) | TTFT 2K / 32K (s) |
+|---|---:|---:|
+| Base e70e6cbe0, no profile, Auto selected 1024 MiB | 36.87 / 34.37 | 3.46 / 35.10 |
+| Both switches, seed, fixed 1024 MiB | 51.07 / 48.42 | 3.10 / 34.10 |
+| Both switches, seed, Auto selected 3691 MiB | 60.76 / 56.17 | 2.57 / 33.72 |
+| Parallel PLE, seed, all CPU experts mapped | 65.60 / 62.38 | 2.99 / 34.24 |
+
+Each seeded run started with a fresh copy of the same four-request profile.
+The fixed-budget comparison includes both the profile and the code changes.
+With the profile alone and 1024 MiB the 2K run reached 42.22 tokens/s.
+At 32K the largest sampled process working set during decode was 5.25 GiB
+with the experimental Auto run and 9.26 GiB with all CPU experts mapped.
+These samples exclude the GPU and do not measure the system file cache.
+
 ## Memory and guesses
 
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.

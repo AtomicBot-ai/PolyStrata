@@ -446,16 +446,26 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
 
 void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
     uint64_t hash = uint64_t(token) * mult_[0];
+    uint64_t hashes[2];
     bool cut = false;
     for (int k = 1; k <= 2; ++k) {
         cut = cut || prev[2 - k] == 248044;
         hash ^= uint64_t(cut ? 248044 : prev[2 - k]) * mult_[k];
-        for (int h = (k - 1) * 8; h < k * 8; ++h) {
-            const auto* row = table_ + (offset_[h] + hash % vocab_[h]) * row_bytes_;
-            for (int j = 0; j < 4; ++j)
-                decode_(row + j * row_bytes_ / 4, out + h * 128 + j * 32);
-        }
+        hashes[k - 1] = hash;
     }
+    // Each head reads a different mapped row. Let independent page faults overlap
+    // without pinning the table or keeping a second copy. Each task owns 128 floats.
+    const auto read_head = [&](int h) {
+        const auto* row = table_ + (offset_[h] + hashes[h / 8] % vocab_[h]) * row_bytes_;
+        for (int j = 0; j < 4; ++j)
+            decode_(row + j * row_bytes_ / 4, out + h * 128 + j * 32);
+    };
+    static const bool parallel = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (parallel && locked_.empty() && threads() > 1) on_threads(16, read_head);
+    else for (int h = 0; h < 16; ++h) read_head(h);
 }
 
 #if defined(STRATA_GPU_METAL)
