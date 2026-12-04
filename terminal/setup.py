@@ -11040,6 +11040,10 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         warn(f"going on with {vram:.0f} GB of VRAM, as you chose")
     elif vram < 30:
         ran = fam.get("ran_on_gb", 32)                 # a card of 8 GB reports 8,188 MiB
+        if family == "qwen4-poly" and model == "AD-IQ2_XS":
+            ran = 8
+            say("  Tested on Windows with an 8 GB RTX 4070 Laptop and 16 GB RAM. "
+                "The RAM estimate assumes more weights stay cached. With less RAM, the engine can read them from disk.")
         warn((f"{title} has run on no card under {ran} GB. " if round(vram) < ran else "") +
              f"On {vram:.0f} GB about {100 * held / d['arena_gb']:.0f}% of {title}'s experts fit in VRAM "
              f"({100 * poly_held_gb(d, 31.84) / d['arena_gb']:.0f}% on a 32 GB card): more of every answer is "

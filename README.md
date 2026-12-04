@@ -5,6 +5,8 @@
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
 
+**Windows CUDA** · [Run Qwen4 on 8 GB VRAM and 16 GB RAM](#qwen4-on-windows-with-8-gb-vram-and-16-gb-ram)
+
 **Apple Silicon** · [Run Qwen4-35B-A3B with Metal and MTP](#qwen4-on-metal-with-mtp)
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
@@ -63,6 +65,36 @@ The server can change between installed models while it runs ([how](docs/BACKEND
 PolyStrata was created by [VecSzn](https://github.com/VecSzn).
 PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
 Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
+
+## Qwen4 on Windows with 8 GB VRAM and 16 GB RAM
+
+For **Qwen4-35B-A3B**, choose the `qwen4-poly` engine and AtomicChat
+`AD-IQ2_XS`. Run this in PowerShell from a checkout containing the
+[automatic CUDA settings](docs/QWEN4_POLY.md#automatic-windows-cuda-settings-for-iq2).
+Setup builds from source and downloads the 24.23 GB model. Allow extra
+disk space for the build. An SSD helps when weights have to come from disk.
+
+```powershell
+.\START-HERE.bat --setup --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
+```
+
+On a fresh install with one **8 GB NVIDIA Ada GPU** (CUDA capability 8.9),
+the worker enables embedded MTP and starts with a built-in expert profile.
+It adjusts the expert cache to available memory. Leave the RAM budget on Auto.
+Setup may warn that keeping all weights cached would take more RAM. The
+worker can read weights from the model file as needed.
+
+Look for `automatic IQ2 placement and MTP` in the worker log. If an older
+configuration disabled drafting, add `--mtp on` to the setup command.
+An existing expert profile takes precedence. Other GPUs and quantizations
+have different defaults.
+
+On a Legion with an RTX 4070 Laptop, i7-14700HX and Windows limited to
+16 GB RAM, the native worker generated **61.6 tokens/s after 2K input tokens**
+and **59.1 tokens/s after 32K**. Time to first token was **2.43 s** and
+**31.80 s**, excluding model loading. These are single runs of 128 output
+tokens. Available memory, CPU, storage and the prompt affect speed.
+See [measurements and native worker instructions](docs/QWEN4_POLY.md).
 
 ## Qwen4 on Metal with MTP
 

@@ -1,5 +1,12 @@
 # Qwen4-35B-A3B
 
+For Windows with 8 GB VRAM and 16 GB RAM, follow the
+[Qwen4 Poly setup](../../README.md#qwen4-on-windows-with-8-gb-vram-and-16-gb-ram).
+The `qwen4-poly` family supports automatic MTP on the tested Ada IQ2 configuration.
+See [Poly engine settings](../QWEN4_POLY.md) for CUDA and Metal.
+
+## Strata engine (family qwen4)
+
 Experimental text generation with the [AtomicChat GGUF files](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/tree/68efc5e44f4c93ea83c72e6716c3e5d6d097511d).
 Run setup from this checkout. It builds a separate `strata` engine for this model.
 
