@@ -529,6 +529,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     par = getattr(a, "parallel", None)
     eff_parallel = 1 if fam.get("one_request") else max(
         1, par if par is not None else int(previous.get("parallel") or 1))
+    if a.family == "qwen4-poly":
+        draft_on = a.mtp == "on" and not getattr(a, "no_draft", False)
     use_draft = draft_on and not (a.family == "inkling" and eff_parallel >= 2)
     base = d.get("hf", fam["hf"]).format(q=model)
     for file in files:
@@ -565,6 +567,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         pack.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT.parent / "terminal" / "data" / shipped, profile)
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
+    if a.family == "qwen4-poly":
+        args += S.qwen4_poly_args(draft_on, a.ple_io)
     if draft:
         args += ["--draft-model", str(draft)]
     elif not draft_on and (d.get("draft") == "own" or fam.get("draft")):
@@ -750,6 +754,7 @@ def main(argv=None) -> int:
     ap.add_argument("--host")
     ap.add_argument("--api-key")
     ap.add_argument("--draft-vocab", choices=list(S.DRAFT_VOCABS))
+    ap.add_argument("--ple-io", choices=["auto", "mmap", "ram"], default="auto")
     ap.add_argument("--mtp", choices=["on", "off"])
     ap.add_argument("--no-browser", dest="browser", action="store_false", default=None)
     ap.add_argument("--data-dir")
@@ -771,7 +776,7 @@ def main(argv=None) -> int:
                          "slower; default: asked, yes)")
     P.add_arguments(ap)
     a, rest = ap.parse_known_args(argv)
-    if a.family == "qwen4" and a.model == "Q8_0":
+    if a.family in ("qwen4", "qwen4-poly") and a.model == "Q8_0":
         a.model = "Q8_0-Qwen4"
     if a.list_models:
         for family, entry in model_catalog().items():

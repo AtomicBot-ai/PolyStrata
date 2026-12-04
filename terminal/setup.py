@@ -1372,6 +1372,25 @@ FAMILIES = {
               "shards": 1, "tag": "qwen4-", "name": "qwen4-35b-a3b", "shape": "q4_lite", "vision": False,
               "drafter": "none", "pack_args": ["--compat-bf16"], "sha256": QWEN4_FILES, "license": "Apache-2.0"},
 }
+# Same published shards as Strata. Poly reads them directly and keeps its
+# tokenizer, profile and run configuration under a separate tag.
+FAMILIES["qwen4-poly"] = {
+    **{k: FAMILIES["qwen4"][k] for k in ("title", "by", "hf", "file", "shards", "sha256", "license")},
+    "about": "Experimental text inference with embedded MTP on Metal or CUDA",
+    "engine": "poly", "tag": "qwen4-poly-", "name": "qwen4-35b-a3b-poly",
+    "experimental": True, "windows": True, "vision": False, "one_card": True, "one_request": True,
+    "row_bytes": 33792,
+    "models": {name: dict(spec, draft="own", vram_beside_gb=spec["trunk_gb"]-spec["arena_gb"]+2,
+                          ple_gb=max(0, spec["download_gb"]-spec["trunk_gb"]-1))
+               for name, spec in MODELS.items() if "qwen4" in spec.get("families", ())},
+}
+
+
+def qwen4_poly_args(mtp, ple_io):
+    return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io,
+            "--window", "2" if mtp else "1"] + (["--qwen4-mtp"] if mtp else [])
+
+
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
 # own (src/qwen35; `strata` switches to it from the file's architecture).  No pack, no expert profile, no separate MTP
@@ -10262,7 +10281,7 @@ def poly_default(sizes, ram, vram_gb) -> str:
 def poly_ram_need(d, vram_gb) -> float:
     """About the GB of RAM a size wants on that card: the experts the card does not hold, in the OS file cache,
     and room for the rest.  An estimate from one machine (32 GB of VRAM, 120 GB of RAM)."""
-    return d["arena_gb"] - poly_held_gb(d, vram_gb) + POLY_RAM_BESIDE_GB
+    return d["arena_gb"] - poly_held_gb(d, vram_gb) + POLY_RAM_BESIDE_GB + d.get("ple_gb", 0)
 
 
 def poly_fits(d, ram, vram_gb, hip) -> bool:
@@ -11086,6 +11105,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ok("conversation cache: " + (f"up to {conv} MiB of RAM" if conv else "off (the last conversation is kept)"))
 
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
+    if family == "qwen4-poly":
+        draft_choice = a.mtp == "on" and not getattr(a, "no_draft", False)
     eff_parallel = (a.parallel if a.parallel >= 2 else 1) if a.parallel is not None else (
         1 if fam.get("one_request") is True else poly_saved_parallel([cfg_path, earlier]))
     # Inkling 2's DSpark drafter runs on one NVIDIA card or a Mac, one sequence at a time: skip it automatically on AMD
@@ -11260,6 +11281,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
 
     step(7, "writing the start script")
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
+    if family == "qwen4-poly":
+        args += qwen4_poly_args(draft_choice, a.ple_io)
     if draft:
         args += ["--draft-model", str(draft)]
     elif not draft_choice and (d.get("draft") == "own" or fam.get("draft")):
@@ -13271,6 +13294,7 @@ def main() -> int:
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the engine leaves free for other programs (a game, another model; the engine's "
                          "default: 700); the expert cache takes that much less")
+    ap.add_argument("--ple-io", choices=["auto", "mmap", "ram"], default="auto", help="Qwen4 Poly token table residency")
     ap.add_argument("--mtp", choices=["on", "off"],
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
@@ -13333,7 +13357,7 @@ def main() -> int:
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
-    if a.family == "qwen4" and a.model == "Q8_0":
+    if a.family in ("qwen4", "qwen4-poly") and a.model == "Q8_0":
         a.model = "Q8_0-Qwen4"
     if a.family == "qwen4" and (CONTROL or a.backend == "sycl"):
         fail("Qwen4-35B-A3B needs a CUDA, HIP or Metal source build")
@@ -13798,6 +13822,10 @@ def main() -> int:
         warn(nvfp4_cpu_note(avx2, avx512))
     if fam.get("license"):
         say(f"  Its license: {fam['license']}")
+    if family == "qwen4-poly":
+        if hip or multi or a.backend == "sycl" or getattr(a, "drafter", None) == "dflash2":
+            fail("Qwen4 Poly needs one CUDA or Metal device and supports only the embedded draft")
+        a.build = True
     if fam.get("engine") == "poly":                     # another engine: its own questions and steps
         return poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted)
     if a.kv and a.kv not in STRATA_KV:
