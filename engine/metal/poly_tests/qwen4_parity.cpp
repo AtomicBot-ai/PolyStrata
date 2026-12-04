@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_ops.hpp"
 #include "ggml.h"
 #include "strata/poly/kernels.hpp"
@@ -18,7 +19,17 @@ struct Matrix {
         std::mt19937 rng(rows + width);
         for (float& v : w)
             v = std::uniform_real_distribution<float>(-.04f, .04f)(rng);
-        ggml_quantize_chunk(type, w.data(), data.data(), 0, rows, width, nullptr);
+        if (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS) {
+            // Every code is valid. Set finite block scales and use ggml as the reference decoder.
+            for (auto& byte : data)
+                byte = static_cast<unsigned char>(rng());
+            for (size_t i = 0; i < data.size(); i += ggml_type_size(type)) {
+                data[i] = 0;
+                data[i + 1] = 0x10;
+            }
+        } else {
+            ggml_quantize_chunk(type, w.data(), data.data(), 0, rows, width, nullptr);
+        }
         ggml_get_type_traits(type)->to_float(data.data(), w.data(), w.size());
     }
     float dot(int row, const float* x) const {
@@ -28,8 +39,8 @@ struct Matrix {
     void upload(Buffer& b) const { b.put(data.data(), data.size()); }
 };
 
-int shared(g::Stream s) {
-    Matrix w(1024, 2048, GGML_TYPE_Q8_0);
+int shared(g::Stream s, bool six) {
+    Matrix w(1024, 2048, six ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0);
     auto x = values(4096), router = values(257 * 2048, .002f), d = values(16 * 2048), weights = values(16, .15f),
          fo = values(4096, .2f), inj = values(8), residual = values(16384);
     Buffer input(x), r(router), gate(w.data.size() / 2), up(w.data.size() / 2), scores(512 * 4), sg(8),
@@ -41,7 +52,7 @@ int shared(g::Stream s) {
     scalar.put(router.data() + 256 * 2048, 2048 * 4);
     q4_dispatch(s, 386,
                 Q4SharedArgs{{input.ptr, r.ptr, scalar.ptr, gate.ptr, up.ptr, scores.ptr, sg.ptr, hidden.ptr}, .3f},
-                "q4_shared", 128);
+                six ? "q4_shared_q6" : "q4_shared", 128);
     q4_dispatch(s, 16, Q4Args{{experts.ptr, wt.ptr, down.ptr, sg.ptr, inject.ptr, out.ptr}, Q4Op::Inject, 2},
                 "q4_combine", 256);
     ck(g::stream_synchronize(s));
@@ -96,8 +107,9 @@ int recurrent(g::Stream s) {
 }
 
 int experts(g::Stream s, int wide) {
-    Matrix gu(1024, 2048, wide ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K),
-        down(2048, 512, wide ? GGML_TYPE_Q6_K : GGML_TYPE_Q5_K);
+    const ggml_type gates[] = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S};
+    const ggml_type downs[] = {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS};
+    Matrix gu(1024, 2048, gates[wide]), down(2048, 512, downs[wide]);
     auto packed = gu.data;
     packed.insert(packed.end(), down.data.begin(), down.data.end());
     Buffer slot(packed.size()), table(sizeof(void*)), ids(16 * sizeof(int));
@@ -107,8 +119,13 @@ int experts(g::Stream s, int wide) {
     ids.put(std::vector<int>(16).data(), 16 * sizeof(int));
     auto x = values(4096);
     Buffer input(x), h(16 * 512 * 4), y(16 * 2048 * 4);
-    q4_run(s, 16 * 128, {{table.ptr, ids.ptr, input.ptr, h.ptr}, Q4Op::ExpertGate, 2, wide, 0, INFINITY});
-    q4_run(s, 16 * 32, {{table.ptr, ids.ptr, h.ptr, y.ptr}, Q4Op::ExpertDown, 2, wide, int(gu.data.size())});
+    if (wide >= 2) {
+        metal_detail::qwen_iq(s, table.ptr, ids.ptr, input.ptr, h.ptr, y.ptr, 16, unsigned(gu.data.size()), INFINITY,
+                              wide == 2);
+    } else {
+        q4_run(s, 16 * 128, {{table.ptr, ids.ptr, input.ptr, h.ptr}, Q4Op::ExpertGate, 2, wide, 0, INFINITY});
+        q4_run(s, 16 * 32, {{table.ptr, ids.ptr, h.ptr, y.ptr}, Q4Op::ExpertDown, 2, wide, int(gu.data.size())});
+    }
     ck(g::stream_synchronize(s));
     std::vector<float> hr(16 * 512), yr(16 * 2048);
     for (int r = 0; r < 16; ++r) {
@@ -221,9 +238,11 @@ int main(int argc, char** argv) {
     const std::string_view which = argc == 2 ? argv[1] : "all";
     int bad = 0;
     if (which == "all" || which == "shared")
-        bad += shared(s);
+        bad += shared(s, false) + shared(s, true);
     if (which == "all" || which == "gdn")
         bad += recurrent(s);
+    if (which == "all" || which == "iq2")
+        bad += experts(s, 2) + experts(s, 3);
     if (which == "all" || which == "experts")
         bad += experts(s, 0) + experts(s, 1);
     if (which == "all" || which == "attention")
@@ -232,8 +251,8 @@ int main(int argc, char** argv) {
         bad += hc(s);
     if (which == "all" || which == "iq") bad += hc(s, true);
     if (which == "all" || which == "iq" || which == "q6") bad += dense_k(s);
-    if (which != "q6" && which != "iq" && which != "all" && which != "shared" && which != "gdn" && which != "experts" && which != "attention" &&
-        which != "hc")
+    if (which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" && which != "gdn" &&
+        which != "experts" && which != "attention" && which != "hc")
         throw std::runtime_error("unknown Qwen4 case");
     ck(g::stream_destroy(s));
     return bad != 0;

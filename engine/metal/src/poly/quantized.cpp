@@ -144,6 +144,28 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
 bool mm_gemm(const void* a,const void* b,float* y,int m,int n,int k,bool f32,void* s) {
     return mm_gemm_ex(a,b,y,m,n,k,f32?GemmPrec::F32:GemmPrec::F16,s);
 }
+void qwen_iq(void* stream, const void* slots, const void* ids, const void* input, void* hidden, void* output,
+             unsigned rows, unsigned offset, float limit, bool xs) {
+    static const auto source = quant_source();
+    struct Args {
+        const void* p[4];
+        unsigned offset;
+        float limit;
+    };
+    auto run = [&](const char* name, const void* x, void* y, unsigned groups) {
+        Args a{{slots, ids, x, y}, offset, limit};
+        for (auto& p : a.p) {
+            void* mapped = nullptr;
+            auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(p));
+            if (rc != gpu::kSuccess)
+                throw std::runtime_error(gpu::error_string(rc));
+            p = mapped;
+        }
+        dispatch("poly_quantized", source, name, a, stream, {groups, 1, 1}, 128, {a.p, 4, true, a.p[0]});
+    };
+    run(xs ? "q4_gate_xs" : "q4_gate_s", input, hidden, rows * 128);
+    run(xs ? "q4_down_s" : "q4_down_xxs", hidden, output, rows * 64);
+}
 void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,void* s) {
     if(rows<=0 || cols<=0) return;
     QArgs a;a.p[0]=x;a.p[1]=out_h;a.ni=int(cols);a.rows=int(rows);a.xstride=ld;

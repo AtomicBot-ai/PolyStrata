@@ -506,3 +506,70 @@ kernel void q36_embed_bf16(constant QArgs& a [[buffer(0)]],uint2 group [[threadg
     device const ushort* w=reinterpret_cast<device const ushort*>(static_cast<device uchar*>(a.p[0])+ulong(id)*a.stride);
     static_cast<device float*>(a.p[2])[ulong(group.y)*a.ni+col]=as_type<float>(uint(w[col])<<16);
 }
+
+// Qwen4 IQ2_XS uses IQ2_XS/IQ2_S or IQ2_S/IQ3_XXS per layer. Read Poly's
+// live slots directly. A SIMD group shares one input across gate and up.
+struct QwenIQ {
+    device const ulong* slots;
+    device const int* ids;
+    device const float* x;
+    device float* y;
+    uint offset;
+    float limit;
+};
+inline void iq_unpack(device const block_iq2_xs* b, short k, thread float4x4& w) {
+    dequantize_iq2_xs(b, k, w);
+}
+inline void iq_unpack(device const block_iq3_xxs* b, short k, thread float4x4& w) {
+    dequantize_iq3_xxs(b, k, w);
+}
+template <class B> inline float iq_piece(device const B* b, short k, thread const float* x) {
+    float4x4 w;
+    iq_unpack(b, k, w);
+    float sum = 0;
+    for (uint j = 0; j < 4; ++j)
+        sum += dot(w[j], float4(x[4 * j], x[4 * j + 1], x[4 * j + 2], x[4 * j + 3]));
+    return sum;
+}
+inline float iq_piece(device const block_iq2_s* b, short k, thread const float* x) {
+    return dot_iq2_s::run(b, k, x, 0);
+}
+template <class B>
+kernel void iq_gate(constant QwenIQ& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                    uint b [[threadgroup_position_in_grid]]) {
+    uint r = b / 128, row = b % 128 * 4 + i / 32, lane = i % 32;
+    device const B* w = (device const B*)a.slots[a.ids[r]] + row * 8;
+    float g = 0, u = 0;
+    for (uint j = lane; j < 128; j += 32) {
+        float x[16];
+        for (uint k = 0; k < 16; ++k)
+            x[k] = a.x[(r / 8) * 2048 + j * 16 + k];
+        g += iq_piece(w + j / 16, j % 16, x);
+        u += iq_piece(w + 4096 + j / 16, j % 16, x);
+    }
+    g = min(simd_sum(g), a.limit);
+    u = clamp(simd_sum(u), -a.limit, a.limit);
+    if (!lane)
+        a.y[r * 512 + row] = g / (1.f + exp(-g)) * u;
+}
+template <class B>
+kernel void iq_down(constant QwenIQ& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                    uint b [[threadgroup_position_in_grid]]) {
+    uint r = b / 64, row = b % 64 * 32 + i / 4, lane = i % 4;
+    device const B* w = (device const B*)((device const uchar*)a.slots[a.ids[r]] + a.offset) + row * 2;
+    float v = 0;
+    for (uint j = lane; j < 32; j += 4) {
+        float x[16];
+        for (uint k = 0; k < 16; ++k)
+            x[k] = a.x[r * 512 + j * 16 + k];
+        v += iq_piece(w + j / 16, j % 16, x);
+    }
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    if (!lane)
+        a.y[r * 2048 + row] = v;
+}
+template [[host_name("q4_gate_xs")]] kernel decltype(iq_gate<block_iq2_xs>) iq_gate<block_iq2_xs>;
+template [[host_name("q4_gate_s")]] kernel decltype(iq_gate<block_iq2_s>) iq_gate<block_iq2_s>;
+template [[host_name("q4_down_s")]] kernel decltype(iq_down<block_iq2_s>) iq_down<block_iq2_s>;
+template [[host_name("q4_down_xxs")]] kernel decltype(iq_down<block_iq3_xxs>) iq_down<block_iq3_xxs>;

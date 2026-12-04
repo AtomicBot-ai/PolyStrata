@@ -253,6 +253,31 @@ and 8192 input IDs.
 python3 tools/bench/qwen4_resize.py "$POLY" "$GGUF" "$IDS" --mtp
 ```
 
+### IQ2_XS fused experts on Metal
+
+The same pieces switch now enables direct IQ2 expert products when the trunk fits.
+The router runs alongside the Q6_K shared gate and up projections. Routed gate and
+up read the same activation and use Poly's current slot pointers. Down reads the
+result directly. Partial trunk placement still uses the ordinary hybrid path.
+
+On the 48 GiB M4 Max, three runs of the same 43-token prompt generated 128 greedy
+tokens each, with no prefix reuse. Median streamed rates and time to first token were
+
+* Poly without MTP, 90.16 tokens/s and 227 ms (previous rate 70.10).
+* Poly with MTP, 108.21 tokens/s and 234 ms (previous rate 88.76).
+* Strata without MTP, 104.38 tokens/s and 257 ms, using its mapped GGUF window.
+
+These are short requests. The engines use different attention and weight access
+paths. All six new Poly replies matched each other. The first difference from the
+previous Poly reply was token 40. The fused path skips intermediate quantization.
+The two expert format pairs matched the ggml reference within 0.000001 in the
+Metal parity test. This does not establish equivalent model quality.
+
+With MTP, increasing the reserve to 31000 MiB cut the cache from 10496 to 3935
+slots in 217 ms. Hybrid decode ran at 15.2 tokens/s in that request. Releasing the
+reserve restored full placement in about 3.85 seconds. Both requests reused 257
+tokens and reproduced the original 16-token continuation.
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the

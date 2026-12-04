@@ -4,6 +4,9 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/kernels.hpp"
 #include "qwen4_ops.hpp"
+#ifdef STRATA_GPU_METAL
+#include "../../metal/src/poly/quantized.hpp"
+#endif
 #include "strata/artifact/dequant.hpp"
 #include "strata/quant/types.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -225,16 +228,23 @@ bool iq3_experts(const Layer& l) {
            ((l.gu_type == uint32_t(T::IQ3_S) && l.d_type == uint32_t(T::IQ4_XS)) ||
             (l.gu_type == uint32_t(T::IQ4_XS) && l.d_type == uint32_t(T::Q4_K)));
 }
+bool iq2_experts(const Layer& l) {
+    using T = quant::Type;
+    return !l.mixed() && l.h_s_gate.empty() && l.h_s_up.empty() && l.h_s_down.empty() &&
+           ((l.gu_type == uint32_t(T::IQ2_XS) && l.d_type == uint32_t(T::IQ2_S)) ||
+            (l.gu_type == uint32_t(T::IQ2_S) && l.d_type == uint32_t(T::IQ3_XXS)));
+}
 } // namespace
 // These three stages share a predicate. Only a fully resident trunk window can leave
 // the shared gate and weighted sum pending until layer_tail. Poly invalidates
 // all recordings when it changes the cache or moves its scratch buffers.
 bool Qwen4::resident_step(const Layer& l, int n) const {
+    const bool six = metal_piecewise_ && l.sh_gate.type == uint32_t(quant::Type::Q6_K) && iq2_experts(l);
+    const bool eight = l.sh_gate.type == q8 && (compact_experts(l) || (metal_piecewise_ && iq3_experts(l)));
     return (n == 1 || (draft_ && n == 2)) && (!draft_ || &l != &layers_[n_layer_]) && opt_.metal_optimize &&
-           !opt_.dump && trunk_cached() && d_slots_ && card_rows() >= n * n_used_ &&
-           (compact_experts(l) || (metal_piecewise_ && iq3_experts(l))) &&
-           l.gate_inp.type == uint32_t(quant::Type::F32) && l.sh_gate.type == q8 && l.sh_up.type == q8 &&
-           l.sh_down.type == q8 && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
+           !opt_.dump && trunk_cached() && d_slots_ && card_rows() >= n * n_used_ && (six || eight) &&
+           l.gate_inp.type == uint32_t(quant::Type::F32) && l.sh_up.type == l.sh_gate.type &&
+           l.sh_down.type == l.sh_gate.type && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
 }
 
 void Qwen4::moe_shared(const Layer& l, int il, int n) {
@@ -245,6 +255,11 @@ void Qwen4::moe_shared(const Layer& l, int il, int n) {
 
 bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* const* table) {
     // Keep Poly’s router picks and its current slot table.
+    if (metal_piecewise_ && iq2_experts(l) && resident_step(l, n)) {
+        metal_detail::qwen_iq(st_, table, d_ids_, xn_, h_, d_, n * n_used_, unsigned(l.gu2()), clamp_exp_[il],
+                              l.gu_type == uint32_t(quant::Type::IQ2_XS));
+        return true;
+    }
     if (!compact_experts(l) || !trunk_cached())
         return false;
     const int rows = n * n_used_;
@@ -410,13 +425,14 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     dbg("hc_ffn", il, xn_, E);
 #if defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
-        // IQ experts use the ordinary indexed products, which consume xq_.
+        // IQ3 experts use the ordinary indexed products, which consume xq_.
         // Their final sum can still share the Compact residual kernel.
-        if (!compact_experts(l)) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+        if (iq3_experts(l))
+            kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
         q4_dispatch(
             st_, n * 193,
             Q4SharedArgs{{xn_, l.gate_inp.p, b.sh_gate_inp.p, l.sh_gate.p, l.sh_up.p, rl_, sg_, h_}, clamp_shexp_[il]},
-            "q4_shared", 128);
+            l.sh_gate.type == q8 ? "q4_shared" : "q4_shared_q6", 128);
         return;
     }
 #endif

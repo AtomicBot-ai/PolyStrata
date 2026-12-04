@@ -794,17 +794,23 @@ struct Q4SharedArgs {
     device float *scores, *sg, *hidden;
     float limit;
 };
-kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
-                      uint b [[threadgroup_position_in_grid]]) {
+template <bool Six>
+kernel void q4_shared_impl(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                           uint b [[threadgroup_position_in_grid]]) {
     const uint t = b / 193, row = (b % 193) * 4 + i / 32, lane = i % 32;
     device float4* x = (device float4*)(a.x + t * 2048);
     if (row < 512) {
         float g = 0, u = 0;
-        for (uint j = lane; j < 64; j += 32) {
-            uint off = (row * 64 + j) * 17;
-            g += q4_q8_dot(a.gate + off, x + 8 * j);
-            u += q4_q8_dot(a.up + off, x + 8 * j);
-        }
+        if (Six) {
+            const uint off = (row * 8 + lane / 4) * 210;
+            g = q6_dot64((device const uchar*)a.gate + off, lane % 4, x + lane * 16);
+            u = q6_dot64((device const uchar*)a.up + off, lane % 4, x + lane * 16);
+        } else
+            for (uint j = lane; j < 64; j += 32) {
+                uint off = (row * 64 + j) * 17;
+                g += q4_q8_dot(a.gate + off, x + 8 * j);
+                u += q4_q8_dot(a.up + off, x + 8 * j);
+            }
         g = min(simd_sum(g), a.limit);
         u = clamp(simd_sum(u), -a.limit, a.limit);
         if (!lane)
@@ -823,6 +829,9 @@ kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_po
         }
     }
 }
+
+template [[host_name("q4_shared")]] kernel decltype(q4_shared_impl<false>) q4_shared_impl<false>;
+template [[host_name("q4_shared_q6")]] kernel decltype(q4_shared_impl<true>) q4_shared_impl<true>;
 
 // Fold moe_combine_sh and the residual write into a single pass.
 kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_position_in_grid]]) {
