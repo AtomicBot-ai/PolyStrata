@@ -24,6 +24,10 @@ class Qwen4Poly(unittest.TestCase):
                 files.append(file)
         self.assertCountEqual(files, setup.QWEN4_FILES)
 
+    def test_auto_leaves_draft_selection_to_worker(self):
+        args = setup.qwen4_poly_args(None, "auto")
+        self.assertEqual(args, ["--kv", "fp16", "--lookup", "0", "--ple-io", "auto"])
+
     def test_embedded_only(self):
         for mode in ("auto", "mmap", "ram"):
             for mtp in (False, True):

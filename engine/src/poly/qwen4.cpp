@@ -27,6 +27,52 @@ constexpr int E = 2048, H = 4 * E;
 constexpr size_t history = 9 * H + 2; // convolution and two previous token IDs
 } // namespace
 
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+bool Qwen4::small_cuda_defaults(const Shards& file, Options& o) {
+    // Only the single-model CLI can safely set process-wide CUDA kernel defaults.
+    const char* enabled = std::getenv("STRATA_POLY_QWEN4_AUTO");
+    if (!o.cli_kernel_defaults || !o.draft || o.window == 1 || o.dump || o.prompt_batch == 1 ||
+        o.freeze_experts || o.lock_experts || o.defer_rank >= 0 || !o.layer_split.empty() ||
+        std::getenv("STRATA_GPU_EXPERTS") || (enabled && std::strcmp(enabled, "0") == 0)) return false;
+    const auto* draft = file.get("qwen4exp.nextn_predict_layers");
+    if (!draft || draft->u != 1) return false;
+    bool iq2 = false;
+    for (int il = 0; il < 40 && !iq2; ++il) {
+        const auto prefix = "blk." + std::to_string(il) + ".ffn_";
+        const auto* gate = file.find(prefix + "gate_up_exps.weight");
+        if (!gate) gate = file.find(prefix + "gate_exps.weight");
+        iq2 = gate && gate->type == uint32_t(quant::Type::IQ2_XS);
+    }
+    if (!iq2) return false;
+    int device;
+    cudaDeviceProp prop{};
+    ck(cudaGetDevice(&device), "Qwen4 device");
+    ck(cudaGetDeviceProperties(&prop, device), "Qwen4 device properties");
+    if (prop.major != 8 || prop.minor != 9 || prop.totalGlobalMem < (7ull << 30) ||
+        prop.totalGlobalMem > (9ull << 30)) return false;
+    // The architecture probe hides draft tensors. Some exports keep the
+    // metadata but omit the block. Only an explicit MTP request should fail.
+    if (!o.qwen4_mtp) {
+        const Shards with_draft(o.model, true);
+        if (!with_draft.find("blk.40.nextn.eh_proj.weight") ||
+            with_draft.find("blk.40.nextn.embed_tokens.weight") ||
+            with_draft.find("blk.40.nextn.shared_head_head.weight")) return false;
+    }
+    o.qwen4_mtp = true;
+    std::fprintf(stderr, "Qwen4 CUDA: automatic IQ2 placement and MTP on %s\n", prop.name);
+    return true;
+}
+
+void Qwen4::seed_iq2(std::vector<int64_t>& counts) {
+    static constexpr uint16_t seed[] = {
+#include "qwen4_iq2.inc"
+    };
+    static_assert(sizeof(seed) / sizeof(seed[0]) == 41 * 256);
+    counts.assign(seed, seed + 41 * 256);
+    std::fprintf(stderr, "Qwen4 CUDA: built-in IQ2 expert profile\n");
+}
+#endif
+
 Qwen4::~Qwen4() {
     for (auto [p, bytes] : locked_)
         platform::unlock_resident(p, bytes);
@@ -68,7 +114,7 @@ void Qwen4::load_geometry() {
         cudaDeviceProp prop{};
         ck(cudaGetDevice(&device), "Qwen4 device");
         ck(cudaGetDeviceProperties(&prop, device), "Qwen4 device properties");
-        if (prop.major == 12 && prop.minor == 0) {
+        if (qwen4_small_cuda_ || (prop.major == 12 && prop.minor == 0)) {
             auto set_default = [](const char* key, const char* value) {
                 if (std::getenv(key)) return;
 #ifdef _WIN32
@@ -97,6 +143,8 @@ void Qwen4::load_geometry() {
     std::fprintf(stderr, "Qwen4 CUDA: graphs=%d attention=%d pass=%d mix=%d q5_bf16=%d qfuse=%d group=%d\n",
                  int(opt_.graphs), cuda_attention_, pass_replay_, cuda_mix_, q5_mix && expand_mix_, fuse_quant_, group_pairs_);
 #endif
+    const char* parallel = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
+    parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_small_cuda_;
     Qwen35::load_geometry();
     if (opt_.draft && !draft_)
         throw std::runtime_error("missing embedded Qwen4 draft block");
@@ -460,11 +508,7 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
         for (int j = 0; j < 4; ++j)
             decode_(row + j * row_bytes_ / 4, out + h * 128 + j * 32);
     };
-    static const bool parallel = [] {
-        const char* v = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    if (parallel && locked_.empty() && threads() > 1) on_threads(16, read_head);
+    if (parallel_ple_ && locked_.empty() && threads() > 1) on_threads(16, read_head);
     else for (int h = 0; h < 16; ++h) read_head(h);
 }
 

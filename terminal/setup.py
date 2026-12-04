@@ -1387,6 +1387,8 @@ FAMILIES["qwen4-poly"] = {
 
 
 def qwen4_poly_args(mtp, ple_io):
+    if mtp is None:  # Let the native worker inspect the CUDA device and the actual GGUF.
+        return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io]
     return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io,
             "--window", "2" if mtp else "1"] + (["--qwen4-mtp"] if mtp else [])
 
@@ -11106,7 +11108,10 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
 
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
     if family == "qwen4-poly":
-        draft_choice = a.mtp == "on" and not getattr(a, "no_draft", False)
+        if draft_choice and a.mtp is None and sys.platform == "win32" and model == "AD-IQ2_XS":
+            draft_choice = None
+        else:
+            draft_choice = draft_choice and a.mtp == "on"
     eff_parallel = (a.parallel if a.parallel >= 2 else 1) if a.parallel is not None else (
         1 if fam.get("one_request") is True else poly_saved_parallel([cfg_path, earlier]))
     # Inkling 2's DSpark drafter runs on one NVIDIA card or a Mac, one sequence at a time: skip it automatically on AMD
@@ -11275,7 +11280,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     if guesser is not None:
         draft = guesser
         ok(f"draft model: {draft}")
-    elif not draft_choice and (d.get("draft_model") or d.get("draft") == "own" or fam.get("draft")):
+    elif draft_choice is False and (d.get("draft_model") or d.get("draft") == "own" or fam.get("draft")):
         ok("drafting: off (kept in the run config until --mtp on)")
     ok(f"model prepared: {pack}")
 
@@ -11285,7 +11290,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         args += qwen4_poly_args(draft_choice, a.ple_io)
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_choice and (d.get("draft") == "own" or fam.get("draft")):
+    elif draft_choice is False and (d.get("draft") == "own" or fam.get("draft")):
         args.append("--no-draft")
     if conv:
         args += ["--conversation-cache-mib", str(conv)]
@@ -11335,7 +11340,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
            "log": str(ROOT / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if small == "off":
         cfg["small_card"] = "off"                      # kept by a later setup run, on any card (poly_small_card)
-    if not draft_choice:
+    if draft_choice is False:
         cfg["mtp"] = False                             # kept by a later setup run until --mtp on (poly_draft_on)
     if fam.get("tool_call_recovery"):
         cfg["tool_call_recovery"] = True

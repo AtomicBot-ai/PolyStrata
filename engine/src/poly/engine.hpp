@@ -405,6 +405,7 @@ public:
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    bool qwen4_mtp_enabled() const { return opt_.qwen4_mtp; }
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
     /// Single-proposal families that can keep greedy verification on the GPU.
     virtual bool draft_card_picks() const { return false; }
@@ -1554,6 +1555,7 @@ protected:
     void pool_take(const Layer& L, int il, CpuExpert* host, int n);
     bool pool_queue_misses(const Layer&, int il, const CpuExpert*, int n, uint8_t* late);
     void pool_wait(const Layer&, int il, const CpuExpert&);
+    bool qwen4_small_cuda_ = false;
     bool pool_bells_ = false;
     bool trim_ranked_ = false, restore_kept_ = false;
     void pool_read(const Layer& L, PoolRead& r);

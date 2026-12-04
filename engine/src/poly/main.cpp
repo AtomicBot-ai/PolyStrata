@@ -2327,7 +2327,7 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
-                 "  --qwen4-mtp           use the embedded Qwen4 draft block (one guess, full vocabulary)\n"
+                 "  --qwen4-mtp           use the embedded Qwen4 draft block (automatic on Windows 8 GiB Ada IQ2)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
@@ -2509,6 +2509,7 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
+    bool lookup_set = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
@@ -2568,9 +2569,9 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--window") o.window = std::atoi(val());
-        else if (a == "--lookup") lookup = std::atoi(val());
+        else if (a == "--lookup") { lookup = std::atoi(val()); lookup_set = true; }
         else if (a == "--ple-io") o.ple_io = val();
-        else if (a == "--qwen4-mtp") { o.qwen4_mtp = true; lookup = 0; }
+        else if (a == "--qwen4-mtp") { o.qwen4_mtp = true; if (!lookup_set) lookup = 0; }
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
@@ -2777,6 +2778,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
+        if (!lookup_set && engine.qwen4_mtp_enabled()) lookup = 0;
         Session ss(engine, eos, cache, lookup);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;

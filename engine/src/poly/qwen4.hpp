@@ -5,6 +5,10 @@ namespace strata::poly {
 class Qwen4 final : public Qwen35 {
   public:
     ~Qwen4() override;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    static bool small_cuda_defaults(const Shards&, Options&);
+    static void seed_iq2(std::vector<int64_t>& counts);
+#endif
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t, int64_t, uint8_t*) override;
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override;
@@ -83,6 +87,7 @@ class Qwen4 final : public Qwen35 {
     uint64_t mult_[3], vocab_[16], offset_[16];
     std::vector<float> host_;
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
+    bool parallel_ple_ = false;
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override {

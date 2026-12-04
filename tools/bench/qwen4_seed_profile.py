@@ -40,7 +40,8 @@ def main():
                "--kv", "fp16", "--lookup", "0", "--conversation-cache-mib", "0",
                "--window", "2", "--qwen4-mtp", "--ple-io", "mmap", "--vram-reserve-mib", "512",
                "--expert-profile", str(profile)]
-        env = dict(os.environ, STRATA_Q80_ROWS1="1", STRATA_EXP_MODE="8")
+        # A new calibration must not start with the built-in counts.
+        env = dict(os.environ, STRATA_Q80_ROWS1="1", STRATA_EXP_MODE="8", STRATA_POLY_QWEN4_AUTO="0")
         with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
             try:
                 response(p, "READY")

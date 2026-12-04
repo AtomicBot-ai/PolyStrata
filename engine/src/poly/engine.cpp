@@ -2785,6 +2785,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     }
     if (starts.empty()) {
         std::unique_ptr<Engine> engine = make();
+#if defined(_WIN32) && defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (name == "qwen4exp") {
+            Options configured = o;
+            engine->qwen4_small_cuda_ = Qwen4::small_cuda_defaults(file, configured);
+            engine->load(configured);
+            return engine;
+        }
+#endif
         engine->load(o);
         return engine;
     }
@@ -4474,6 +4482,10 @@ void Engine::load(const Options& o) {
     if (block_guess_) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
+#if defined(_WIN32) && defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (qwen4_small_cuda_ && prior_.empty() && layers_.size() == 41 && n_expert_ == 256)
+        Qwen4::seed_iq2(prior_);
+#endif
     fill_expert_cache();
 #if !defined(STRATA_GPU_METAL)
     fill_expert_card();
@@ -4733,11 +4745,12 @@ void Engine::load(const Options& o) {
             // speculative next-layer host router cannot run inside a CUDA graph.
 #if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             const char* replay = std::getenv("STRATA_POLY_QWEN4_POOL_REPLAY");
-            pool_bells_ = replay && std::strcmp(replay, "1") == 0 && opt_.qwen4_mtp && paired_bells() &&
+            pool_bells_ = (replay ? std::strcmp(replay, "1") == 0 : qwen4_small_cuda_) &&
+                          opt_.qwen4_mtp && paired_bells() &&
                           h_bell_ && !split_ && !ecard_ && !opt_.lock_experts && opt_.defer_rank < 0;
 #if defined(_WIN32)
             const char* trim = std::getenv("STRATA_POLY_QWEN4_TRIM");
-            trim_ranked_ = pool_bells_ && trim && std::strcmp(trim, "1") == 0;
+            trim_ranked_ = pool_bells_ && (trim ? std::strcmp(trim, "1") == 0 : qwen4_small_cuda_);
 #endif
             if (trim_ranked_) std::fprintf(stderr, "Qwen4 CUDA: trim mapped experts by physical RAM pressure\n");
             if (pool_bells_) std::fprintf(stderr, "Qwen4 CUDA: bounded expert pool replay enabled\n");
@@ -5090,8 +5103,9 @@ void Engine::alloc() {
     };
     // Price the same layouts we allocate below, before the expert cache claims the
     // card. Prefer keeping every expert through KV growth. When even the
-    // smallest layout needs streaming, budget at most 1/8 of the remaining
-    // space for prefill so the expert cache still gets most of the card.
+    // smallest layout needs streaming, leave most space for the expert cache.
+    // On 8 GiB Ada the usual eighth cuts IQ2 to 256 rows at 32K. A sixth
+    // allows 512 while still charging the full reserve and future KV growth.
     if (adaptive_prompt_ && rows_ > 64) {
         size_t free_b, total_b;
         ck(cudaMemGetInfo(&free_b, &total_b), "prompt budget");
@@ -5115,7 +5129,7 @@ void Engine::alloc() {
                 for (size_t b : layout(rows_, 0, w.floats * sizeof(float) + w.halves * 2)) bytes += b;
             }
             if (experts + bytes <= available) break;
-            if (!hybrid && bytes <= available / 8) hybrid = rows_;
+            if (!hybrid && bytes <= available / (qwen4_small_cuda_ ? 6 : 8)) hybrid = rows_;
             if (rows_ <= 64) {
                 if (hybrid) rows_ = hybrid;
                 read_rows_ = std::max(rows_, (int) most / rows_ * rows_);

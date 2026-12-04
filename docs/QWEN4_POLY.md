@@ -20,10 +20,36 @@ The local server accepts OpenAI chat requests at `/v1/chat/completions` and Anth
 `/v1/messages`. It serves one request at a time. Image input, external draft models, HIP and
 multiple GPUs are outside this port.
 
-## Experimental CUDA settings for small machines
+## Automatic Windows CUDA settings for IQ2
 
 Tested on Windows with Qwen4-35B-A3B AD-IQ2_XS, an RTX 4070 Laptop with 8 GiB
-of VRAM and Windows booted with 16 GiB of RAM. The switches below default to off.
+of VRAM and Windows booted with 16 GiB of RAM. For the native worker use
+
+```powershell
+.\strata-poly.exe --serve --model $model --max-context 33792
+```
+
+On an 8 GiB Ada GPU the single-model Windows CLI detects IQ2_XS expert
+weights and the embedded draft. It enables MTP, parallel mapped PLE reads,
+the two CUDA kernel defaults below and, when RAM is bounded, replay and
+ranked trimming. Auto keeps the normal Windows VRAM reserve and can spend
+up to a sixth of the remaining hybrid budget on prompt buffers. Explicit
+kernel settings win. Use `--no-draft` or `--window 1` for ordinary decode.
+Set `STRATA_POLY_QWEN4_AUTO=0` to return to manual selection. Fixed expert
+counts, frozen placement, locked experts and deferred routing are excluded.
+
+The executable includes counts from the four synthetic requests in
+`tools/bench/qwen4_seed_profile.py`. With no profile path it learns in
+memory for this run. With `--expert-profile FILE` it prefers an existing
+file and saves updates, starting from the built-in counts if FILE is new.
+To regenerate the include, run the seed helper, then
+`python tools/bench/qwen4_embed_profile.py counts.txt engine/src/poly/qwen4_iq2.inc`.
+
+Fresh Windows setup for AD-IQ2_XS lets the worker choose MTP. Existing
+configs with drafting disabled stay disabled. Run setup with `--mtp on`
+to change that choice. Other configurations retain their previous defaults.
+
+The individual switches also work for manual testing. Set one to 0 to disable it.
 
 * `STRATA_POLY_QWEN4_PARALLEL_PLE=1` lets the CPU workers fetch the 16 independent
   parts of a mapped embedding row together. It does not lock the table in RAM.
@@ -56,7 +82,7 @@ the optional helper runs four synthetic requests once and saves expert counts.
 It uses the AtomicChat Qwen4 tokenizer IDs. Keep an untouched copy if you want
 to compare builds from the same starting point.
 
-Example in PowerShell, with the CUDA runtime on PATH and the model path in
+Manual example in PowerShell, with the CUDA runtime on PATH and the model path in
 `$model`. The last command starts the native stdin/stdout worker.
 
 ```powershell
@@ -88,6 +114,14 @@ Check stderr for `trim mapped experts` and actual pressure events. Choose
 the floor for the machine. A machine with ample free RAM may never trim.
 
 ### Legion measurements
+
+With just the native command above, one run on the Legion below selected
+4649 MiB for experts. It reached 61.57 / 59.10 tokens/s at 2K / 32K,
+with TTFT of 2.425 / 31.803 s. The largest sampled decode working sets
+were 5.47 / 5.75 GiB. No external profile or environment settings were
+used. Auto budgets vary with available memory.
+
+Earlier manual runs follow.
 
 One run per setting, RTX 4070 Laptop 8 GiB, i7-14700HX, 15.73 GiB visible
 to Windows, IQ2_XS, MTP, 128 generated tokens. Each process read the same
