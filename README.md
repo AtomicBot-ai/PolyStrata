@@ -4,46 +4,71 @@
 
 ## Atomic Engine quick start
 
-Run one command from the repository root to serve **Qwen4-35B-A3B** locally
-with embedded MTP and an OpenAI-compatible API. Setup builds the engine,
-downloads the selected AtomicChat GGUF and prepares the tokenizer.
+Run **Qwen4-35B-A3B** directly with `strata-poly`. Download one GGUF from the
+[AtomicChat collection](https://huggingface.co/collections/AtomicChat/qwen-4-35b-a3b)
+and put it in your home directory under `Models`. Start with IQ2_XS on a
+16 GB PC. For IQ3_S or Q4_K_M-Compact, change the filename.
 
-**Mac · Apple Silicon, macOS 15+**
+Build once for [NVIDIA CUDA](#qwen4-on-cuda-with-mtp) or
+[Apple Silicon Metal](#qwen4-on-metal-with-mtp). Then run one command
+from the repository root. The examples allow 32,768 input tokens plus
+1,024 output tokens. Change `--max-context` to set the total token limit.
 
-Install the Command Line Tools once with `xcode-select --install`.
-
-```sh
-./setup.sh --qwen4-metal-fast --model AD-IQ2_XS --yes
-```
-
-**NVIDIA · Linux**
-
-```sh
-./setup.sh --family qwen4-poly --model AD-IQ2_XS --yes
-```
-
-**NVIDIA · Windows PowerShell**
+**CUDA · Windows PowerShell**
 
 ```powershell
-.\START-HERE.bat --family qwen4-poly --model AD-IQ2_XS --yes
+.\build\qwen4-cuda\strata-poly.exe --serve --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS.gguf" --max-context 33792
 ```
 
-For CUDA, use a recent NVIDIA driver and a CUDA build toolchain. On Windows,
-install Visual Studio 2022 Build Tools with Desktop development with C++.
+**CUDA · Linux**
 
-The example downloads **24.2 GB** for IQ2_XS. Replace `AD-IQ2_XS` with `AD-IQ3_S` or
-`AD-Q4_K_M-Compact` to change weights. Already have the GGUF? Add
-`--gguf-dir` followed by its absolute folder path. Omit `--model AD-IQ2_XS --yes`
-to choose interactively. Leave memory management on Auto.
-Use `--context N` to choose a context limit or `--mtp off` to disable MTP.
+```sh
+./build/qwen4-cuda/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf" --max-context 33792
+```
 
-On a single NVIDIA GPU, fresh `qwen4-poly` installs automatically use the
-embedded draft when available. The worker sizes its expert cache to free
-memory. No tuning flags are needed. If a saved configuration disabled MTP,
-run setup again with `--mtp on`. The `--qwen4-cuda-fast` setup shortcut
-still works and requests MTP unless you pass `--mtp off`.
+**Metal · Apple Silicon**
 
-See [Qwen4 speeds and memory use on 8 GB and 24 GB GPUs](#qwen4-cuda-results).
+```sh
+./build/qwen4-metal/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf" --max-context 33792 --qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0
+```
+
+On CUDA the binary detects the embedded draft, sizes the prompt batches and
+adjusts expert placement as memory changes. Add `--no-draft` to disable MTP.
+See [CUDA measurements](#qwen4-cuda-results).
+
+**Native input** uses token IDs over stdin/stdout. Wait for `READY`, enter
+`GEN 8 temperature=0 42,43` and look for `DONE`. Enter `QUIT` to exit.
+For text chat or an OpenAI client, use the HTTP server below.
+
+### Optional setup scripts and OpenAI API
+
+The scripts build the same worker, download the model and tokenizer, and
+start a local Python HTTP server. Use `--context` here for the same total
+limit as the binary's `--max-context`. IQ2_XS downloads about 24.2 GB.
+To reuse a local GGUF, add `--gguf-dir` followed by its absolute folder path.
+
+**Windows · CUDA**
+
+```powershell
+.\START-HERE.bat --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
+```
+
+**Linux · CUDA**
+
+```sh
+./setup.sh --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
+```
+
+**macOS · Metal**
+
+```sh
+./setup.sh --qwen4-metal-fast --model AD-IQ2_XS --context 33792 --yes
+```
+
+For an existing installation, add `--setup` to change saved settings.
+Use `--mtp on` to re-enable drafting or `--mtp off` to disable it.
+The CUDA setup shortcut `--qwen4-cuda-fast` also selects `qwen4-poly`
+and requests MTP unless explicitly disabled.
 
 ### Connect your client
 
@@ -128,6 +153,26 @@ PolyStrata was created by [VecSzn](https://github.com/VecSzn).
 PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
 Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
 
+## Qwen4 on CUDA with MTP
+
+Install CMake 3.24 or newer, Ninja, an NVIDIA driver and a CUDA Toolkit
+that supports your GPU and host compiler. On Windows install Visual Studio
+2022 Build Tools with Desktop development with C++ and open an **x64
+Developer PowerShell**. On Linux use a CUDA-compatible C++ compiler.
+
+From the repository root, build for the GPU in this machine.
+
+```sh
+cmake -S engine -B build/qwen4-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_POLY=ON
+cmake --build build/qwen4-cuda --target strata-poly -j 4
+```
+
+Run the [native command for your OS](#atomic-engine-quick-start).
+The worker uses the embedded draft when available. It prefers keeping all
+experts in VRAM and can use RAM and file-backed weights when space is tight.
+Leave the RAM budget on Auto. No environment variables or launcher are
+needed for the measurements below. See [CUDA controls](docs/QWEN4_POLY.md#automatic-cuda-settings).
+
 <a id="qwen4-on-windows-with-8-gb-vram-and-16-gb-ram"></a>
 
 ## Qwen4 CUDA results
@@ -136,12 +181,7 @@ Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions
 it generated 62.8 tokens/s after a 2K prompt and 58.5 after 32K. IQ3 and
 Compact also ran on the same machine. An SSD helps when weights spill to disk.
 
-To update an existing Windows install and allow room for a 32K prompt plus
-output, run this from the repository root in PowerShell.
-
-```powershell
-.\START-HERE.bat --setup --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
-```
+[Build for CUDA](#qwen4-on-cuda-with-mtp) · [Run the binary](#atomic-engine-quick-start) · [Start the HTTP API](#optional-setup-scripts-and-openai-api)
 
 Each pair shows **2K / 32K input tokens**. Both laptops ran Windows with
 automatic placement and embedded MTP.
@@ -192,18 +232,8 @@ Keep the checkout in place. The binary reads Metal shader sources at runtime.
 
 ### Start the engine
 
-Choose the filename you downloaded. Only one model runs per command.
-
-```sh
-GGUF="$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf"
-# GGUF="$HOME/Models/Qwen4-35B-A3B-AD-IQ3_S.gguf"
-# GGUF="$HOME/Models/Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
-
-./build/qwen4-metal/strata-poly \
-  --model "$GGUF" --serve \
-  --qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0 \
-  --max-context 32768 --prompt-batch 64 --kv fp16 --ple-io mmap
-```
+Run the [native Metal command](#atomic-engine-quick-start) with the filename you downloaded.
+For the local HTTP server, use the [optional setup script](#optional-setup-scripts-and-openai-api).
 
 `--qwen4-metal-fast` enables incremental expert buffers and spin polling.
 Polling uses extra CPU time. Poly keeps its balanced memory policy and can

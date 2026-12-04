@@ -5,14 +5,14 @@ Choose `--family qwen4-poly` for Poly's expert cache, CPU experts, growing KV ca
 conversations. They can read the same weights. Setup gives Poly its own tokenizer directory,
 expert profile and launch configuration.
 
-For the local OpenAI API with MTP, use the [quick start](../README.md#atomic-engine-quick-start).
+For the local OpenAI API with MTP, use the [optional setup scripts](../README.md#optional-setup-scripts-and-openai-api).
 Setup accepts `--qwen4-metal-fast` on Apple Silicon and `--qwen4-cuda-fast` on
 NVIDIA. Either option selects `qwen4-poly` and enables embedded MTP unless
 you explicitly turn it off. Ordinary CUDA setup lets the worker detect the draft block.
 Ordinary Metal setup keeps MTP off.
 
 ```sh
-python3 terminal/setup.py --family qwen4-poly --model AD-Q4_K_M-Compact --context 9216
+python3 terminal/setup.py --family qwen4-poly --model AD-Q4_K_M-Compact --context 33792
 ```
 
 On Windows use `python` in place of `python3`. Add `--gguf-dir DIR` to reuse downloaded files.
