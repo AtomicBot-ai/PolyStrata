@@ -63,8 +63,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - &compiler-cache
-        name: Set up compiler cache
+      - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.20.1
@@ -108,7 +107,10 @@ jobs:
           persist-credentials: false
       - name: Install verified NVIDIA toolkit components
         run: ./.github/scripts/install-atomic-cuda.ps1 -Version '${{ matrix.cuda }}'
-      - *compiler-cache
+      - name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
       - name: Build with the native VS 2022 toolchain
         shell: cmd
         run: |
@@ -147,7 +149,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - *compiler-cache
+      - name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
       - name: Build and verify the release archive
         run: |
           gcc_version=$(g++ -dumpfullversion)
