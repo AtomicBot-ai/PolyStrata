@@ -353,12 +353,47 @@ was 99.6 tokens/s without MTP. With MTP it was 120.6 in a fresh process and
 prefix reuse or parked conversations, MTP gave 120.9 before eviction, 121.3
 after full recovery and 121.0 on the next request. All continuations matched.
 Prompt processing took 8.0 seconds before eviction and 12.6 seconds on both
-later requests. The cause of the slower prefill is unresolved.
+later requests. This run predates the slot regrouping below.
 
 With MTP, raising the reserve to 31000 MiB released 6495 of 10496 slots in
 250 ms. The hybrid request ran at 13.3 tokens/s. Releasing the reserve restored
 all slots in 3.86 seconds. Both requests reused 257 prompt tokens and produced
 the same 16 tokens as the full-cache control.
+
+### Metal prefill after the expert cache grows
+
+With the pieces switch above, growth now puts experts of the same layer and
+slot size back together. Scattered slots split the prompt matrix products
+into many small runs even after every expert fits again. Poly moves resident
+weights inside the allocated buffers and reads only missing weights. This
+adds copy work during growth and temporarily needs one expert of host scratch
+plus slot metadata. The reserve, eviction policy and decode kernels are unchanged.
+
+On M4 Max with 48 GiB, use both switches above, balanced placement, MTP window
+2, lookup off, mmap PLE, FP16 KV, context 9216, prompt batch 64 and conversation
+cache off. In one process per quant, request a reserve of 31000, 28000 or
+26000 MiB respectively, generate eight tokens with mixed CPU/GPU placement,
+then release the reserve and wait for all 10496 slots. The final resize took
+4.27, 6.26 and 8.11 seconds respectively, outside the rates below.
+
+Engine tokens/s, greedy, no prompt reuse. Each triple is before eviction,
+after recovery and on repeat. Long requests use 2048 input and 256 output
+tokens once per phase. Short decode uses the median of three 43-to-128
+requests before and after. Short requests also warm the restored cache.
+
+| AtomicChat quant | Previous recovered prefill | Prefill | Long decode | Short decode |
+| --- | ---: | --- | --- | --- |
+| IQ2_XS | 162.0 | 242.3 / 258.7 / 259.3 | 92.0 / 119.3 / 121.3 | 134.1 / 131.7 |
+| IQ3_S | 161.7 | 238.6 / 254.1 / 254.4 | 78.3 / 100.3 / 100.9 | 114.6 / 113.5 |
+| Q4_K_M-Compact | 153.2 | 234.0 / 248.8 / 248.4 | 77.2 / 97.7 / 99.5 | 115.9 / 113.5 |
+
+All 256 IDs matched the earlier build in each quant and phase. Warmup and
+draft acceptance can affect decode. These runs cover full recovery with MTP.
+They do not predict throughput while weights still spill to CPU.
+
+The separate Compact resize check above also passed with MTP. It shrank to
+5928 slots, used both CPU and GPU, regrouped weights over three growth steps,
+recovered all slots and reused 8191 prompt tokens with all 16 output IDs intact.
 
 ## Reproducing the measurements
 

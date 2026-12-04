@@ -75,6 +75,20 @@ public:
         require(slots[0] == first && slots[1] && !slots[2] && !slots[3], "failed growth lost resident slots");
         place({});
         require(!exp_ && !metal_cache_bytes_ && allocations() == before, "empty cache retained a piece");
+        // One retained piece contains a cycle (1,0), a chain into the new
+        // piece (4,5), and a stationary expert (2). Regrowth must give the
+        // loader the holes in layer order without rereading retained bytes.
+        slots.resize(8);
+        place({0, 1, 2, 4, 5});
+        std::swap(slots[0], slots[1]);
+        place({0, 1, 2, 3, 4, 5, 6, 7});
+        for (int i = 0; i < 8; ++i) {
+            const int expected = i == 0 ? 2 : i == 1 ? 1 : i + 1;
+            require(*static_cast<unsigned char*>(g::host_view(slots[i])) == expected, "regroup lost expert bytes");
+            if (i && i != 5) require(slots[i] == slots[i-1] + 512, "regrowth fragmented a layer");
+        }
+        require(allocations() == before + 2, "regroup allocated an extra Metal buffer");
+        place({});
         policy_fixture();
         host = (uint64_t(4) << 30) - (uint64_t(128) << 20);
         require(!mind(), "small host fluctuation evicted experts");

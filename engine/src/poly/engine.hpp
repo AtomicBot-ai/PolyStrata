@@ -1002,6 +1002,7 @@ protected:
     std::vector<MetalPiece> metal_pieces_;
     std::unordered_map<size_t, std::vector<uint8_t*>> metal_place_slots(
         const std::vector<std::pair<size_t, uint8_t**>>& wanted);
+    size_t metal_group_slots(size_t stride, const std::vector<uint8_t**>& ordered, std::vector<uint8_t*>& holes);
     void metal_load_slots(const std::vector<std::pair<int, int>>& selected);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;

@@ -1780,13 +1780,75 @@ void Engine::metal_invalidate_graphs() {
     }
 }
 
+// moe_rows launches one set of products per contiguous run of a layer.
+// After eviction, simply filling holes leaves the layer scattered even
+// when all its experts fit again. Restore load order within each stride
+// before reading missing weights. The caller has synchronized Metal and
+// dropped recordings and indirect references to the previous layout.
+size_t Engine::metal_group_slots(size_t stride, const std::vector<uint8_t**>& ordered,
+                                 std::vector<uint8_t*>& holes) {
+    struct Slot {
+        uint8_t* address;
+        void* host;
+        size_t source = SIZE_MAX;
+        bool occupied = false;
+    };
+    std::vector<Slot> slots;
+    std::unordered_map<uint8_t*, size_t> index;
+    slots.reserve(ordered.size());
+    for (auto piece : metal_pieces_) {
+        if (piece.stride != stride) continue;
+        auto* base = static_cast<uint8_t*>(gpu::host_view(piece.base));
+        if (!base) throw std::runtime_error("Metal expert buffer is not shared");
+        for (size_t j = 0; j < piece.count; ++j) {
+            auto* p = piece.base + j * stride;
+            index.emplace(p, slots.size());
+            slots.push_back({p, base + j * stride});
+        }
+    }
+    if (slots.size() != ordered.size()) return 0; // partial allocation: keep the normal hybrid placement
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (auto* p = *ordered[i]) {
+            size_t src = index.at(p);
+            slots[src].occupied = true;
+            if (src != i) slots[i].source = src;
+        }
+    }
+
+    // Pull each chain into an empty slot. For a closed cycle save just
+    // its first slot, then use that saved copy to close the cycle.
+    size_t moved = 0;
+    std::vector<uint8_t> saved(stride);
+    for (bool cycles : {false, true}) {
+        for (size_t start = 0; start < slots.size(); ++start) {
+            if (slots[start].source == SIZE_MAX || (!cycles && slots[start].occupied)) continue;
+            if (cycles) std::memcpy(saved.data(), slots[start].host, stride);
+            size_t dst = start;
+            while (slots[dst].source != SIZE_MAX) {
+                size_t src = slots[dst].source;
+                std::memcpy(slots[dst].host, src == start ? saved.data() : slots[src].host, stride);
+                slots[dst].source = SIZE_MAX;
+                dst = src;
+                ++moved;
+            }
+        }
+    }
+    holes.clear();
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (*ordered[i]) *ordered[i] = slots[i].address;
+        else holes.push_back(slots[i].address);
+    }
+    return moved;
+}
+
 // Swaps change slot ownership. Reconstruct it from the live table after
 // settling uploads and retiring recordings, never from the previous fill order.
-// Keep wanted slots in place. Move survivors out of retiring pieces into
+// On shrink, move survivors out of retiring pieces into
 // holes of the same stride before releasing those buffers. Only missing
 // weights (including a partial end piece) go through the ordinary GGUF loader.
 std::unordered_map<size_t, std::vector<uint8_t*>> Engine::metal_place_slots(
     const std::vector<std::pair<size_t, uint8_t**>>& wanted) {
+    const size_t previous_bytes = metal_cache_bytes_;
     std::unordered_map<size_t, size_t> need;
     std::unordered_map<uint8_t*, uint8_t**> owner;
     for (auto [stride, slot] : wanted) {
@@ -1862,14 +1924,24 @@ std::unordered_map<size_t, std::vector<uint8_t*>> Engine::metal_place_slots(
     for (auto piece : metal_pieces_) metal_cache_bytes_ += piece.count * piece.stride + 256;
     size_t missing = 0;
     for (auto [stride, count] : need) missing += count;
+    size_t grouped = 0;
+    if (previous_bytes && metal_cache_bytes_ > previous_bytes) {
+        // wanted is sorted by layer and expert. Separate strides cannot
+        // share buffers. Preserve this order for the loader's pop_back().
+        std::unordered_map<size_t, std::vector<uint8_t**>> ordered;
+        for (auto [stride, slot] : wanted) ordered[stride].push_back(slot);
+        for (auto& [stride, slots] : ordered)
+            if (!need[stride] && !holes[stride].empty())
+                grouped += metal_group_slots(stride, slots, holes[stride]);
+    }
     size_t load = 0;
     for (auto& [stride, slots] : holes) {
         std::reverse(slots.begin(), slots.end());
         load += slots.size();
     }
     if (gpu::metal::prof_level() > 0)
-        std::fprintf(stderr, "strata-poly: Metal experts kept=%zu moved=%zu load=%zu buffers=%zu\n",
-                     wanted.size() - missing - moved - load, moved, load, metal_pieces_.size());
+        std::fprintf(stderr, "strata-poly: Metal experts kept=%zu moved=%zu load=%zu buffers=%zu regrouped=%zu\n",
+                     wanted.size() - missing - moved - load, moved, load, metal_pieces_.size(), grouped);
     return holes;
 }
 
