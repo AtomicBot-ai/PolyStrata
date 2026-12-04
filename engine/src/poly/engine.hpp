@@ -128,6 +128,7 @@ struct Options {
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
     bool qwen4_mtp = false;
+    bool qwen4_cuda_fast = false;
     bool cli_kernel_defaults = false; // Only the single-model executable may set process-wide kernel flags.
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;

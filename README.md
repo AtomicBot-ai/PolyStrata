@@ -2,10 +2,62 @@
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
+## Atomic Engine quick start
+
+Run one command from the repository root to serve **Qwen4-35B-A3B** locally
+with embedded MTP and an OpenAI-compatible API. Setup builds the engine,
+downloads the selected AtomicChat GGUF and prepares the tokenizer.
+
+**Mac · Apple Silicon, macOS 15+**
+
+Install the Command Line Tools once with `xcode-select --install`.
+
+```sh
+./setup.sh --qwen4-metal-fast --model AD-IQ2_XS --yes
+```
+
+**NVIDIA · Linux**
+
+```sh
+./setup.sh --qwen4-cuda-fast --model AD-IQ2_XS --yes
+```
+
+**NVIDIA · Windows PowerShell**
+
+```powershell
+.\START-HERE.bat --qwen4-cuda-fast --model AD-IQ2_XS --yes
+```
+
+For CUDA, use a recent NVIDIA driver and a CUDA build toolchain. On Windows,
+install Visual Studio 2022 Build Tools with Desktop development with C++.
+
+The example downloads **24.2 GB** for IQ2_XS. Replace `AD-IQ2_XS` with `AD-IQ3_S` or
+`AD-Q4_K_M-Compact` to change weights. Already have the GGUF? Add
+`--gguf-dir` followed by its absolute folder path. Omit `--model AD-IQ2_XS --yes`
+to choose interactively. Both presets keep automatic memory management.
+Use `--context N` to choose a context limit or `--mtp off` to disable MTP.
+
+### Connect your client
+
+Wait for `ready` and keep the terminal open. Use **`http://127.0.0.1:8080/v1`**
+as the base URL. The server listens locally. Get the model ID from
+[`/v1/models`](http://127.0.0.1:8080/v1/models). For the example above, try
+this in a second terminal on macOS or Linux.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b-poly-ad-iq2_xs","messages":[{"role":"user","content":"What is 2 + 2?"}],"max_tokens":128,"temperature":0}'
+```
+
+On Windows, use `Invoke-RestMethod http://127.0.0.1:8080/v1/models` to check the server.
+Press Ctrl+C to stop. For direct token input, see the
+[native Metal CLI](#qwen4-on-metal-with-mtp) and [CUDA options](docs/QWEN4_POLY.md#msi-cuda-measurements-and-defaults).
+
+---
+
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
-
-**Apple Silicon** · [Run Qwen4-35B-A3B with Metal and MTP](#qwen4-on-metal-with-mtp)
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
 

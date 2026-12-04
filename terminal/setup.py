@@ -1386,6 +1386,23 @@ FAMILIES["qwen4-poly"] = {
 }
 
 
+def qwen4_fast_setup(parser, a, backend):
+    """Select the HTTP setup family and embedded draft without choosing weights or context."""
+    if not getattr(a, f"qwen4_{backend}_fast", False):
+        return
+    if a.family not in (None, "qwen4-poly"):
+        parser.error(f"--qwen4-{backend}-fast requires --family qwen4-poly")
+    if backend == "cuda":
+        if a.backend not in (None, "cuda"):
+            parser.error("--qwen4-cuda-fast requires CUDA")
+        a.backend = "cuda"
+    a.family = "qwen4-poly"
+    if a.mtp is None:
+        a.mtp = "on"
+    if not a.host:
+        a.host = "127.0.0.1"
+
+
 def qwen4_poly_args(mtp, ple_io):
     return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io,
             "--window", "2" if mtp else "1"] + (["--qwen4-mtp"] if mtp else [])
@@ -11283,6 +11300,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if family == "qwen4-poly":
         args += qwen4_poly_args(draft_choice, a.ple_io)
+        if getattr(a, "qwen4_cuda_fast", False):
+            args.append("--qwen4-cuda-fast")
     if draft:
         args += ["--draft-model", str(draft)]
     elif not draft_choice and (d.get("draft") == "own" or fam.get("draft")):
@@ -13294,6 +13313,7 @@ def main() -> int:
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the engine leaves free for other programs (a game, another model; the engine's "
                          "default: 700); the expert cache takes that much less")
+    ap.add_argument("--qwen4-cuda-fast", action="store_true", help="run Qwen4 Poly with CUDA optimizations and embedded MTP (disable with --mtp off)")
     ap.add_argument("--ple-io", choices=["auto", "mmap", "ram"], default="auto", help="Qwen4 Poly token table residency")
     ap.add_argument("--mtp", choices=["on", "off"],
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
@@ -13338,6 +13358,7 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    qwen4_fast_setup(ap, a, "cuda")
     a._custom_gguf_shards = None                      # set by --custom-gguf; None means "not using your own file"
     if a.output == "jsonl":
         jsonl_start()
