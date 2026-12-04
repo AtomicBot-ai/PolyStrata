@@ -2,10 +2,72 @@
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
+## Atomic Engine quick start
+
+Run one command from the repository root to serve **Qwen4-35B-A3B** locally
+with embedded MTP and an OpenAI-compatible API. Setup builds the engine,
+downloads the selected AtomicChat GGUF and prepares the tokenizer.
+
+**Mac · Apple Silicon, macOS 15+**
+
+Install the Command Line Tools once with `xcode-select --install`.
+
+```sh
+./setup.sh --qwen4-metal-fast --model AD-IQ2_XS --yes
+```
+
+**NVIDIA · Linux**
+
+```sh
+./setup.sh --family qwen4-poly --model AD-IQ2_XS --yes
+```
+
+**NVIDIA · Windows PowerShell**
+
+```powershell
+.\START-HERE.bat --family qwen4-poly --model AD-IQ2_XS --yes
+```
+
+For CUDA, use a recent NVIDIA driver and a CUDA build toolchain. On Windows,
+install Visual Studio 2022 Build Tools with Desktop development with C++.
+
+The example downloads **24.2 GB** for IQ2_XS. Replace `AD-IQ2_XS` with `AD-IQ3_S` or
+`AD-Q4_K_M-Compact` to change weights. Already have the GGUF? Add
+`--gguf-dir` followed by its absolute folder path. Omit `--model AD-IQ2_XS --yes`
+to choose interactively. Leave memory management on Auto.
+Use `--context N` to choose a context limit or `--mtp off` to disable MTP.
+
+On a single NVIDIA GPU, fresh `qwen4-poly` installs automatically use the
+embedded draft when available. The worker sizes its expert cache to free
+memory. No tuning flags are needed. If a saved configuration disabled MTP,
+run setup again with `--mtp on`. The `--qwen4-cuda-fast` setup shortcut
+still works and requests MTP unless you pass `--mtp off`.
+
+See [Qwen4 speeds and memory use on 8 GB and 24 GB GPUs](#qwen4-cuda-results).
+
+### Connect your client
+
+Wait for `ready` and keep the terminal open. Use **`http://127.0.0.1:8080/v1`**
+as the base URL. The server listens locally. Get the model ID from
+[`/v1/models`](http://127.0.0.1:8080/v1/models). For the example above, try
+this in a second terminal on macOS or Linux.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b-poly-ad-iq2_xs","messages":[{"role":"user","content":"What is 2 + 2?"}],"max_tokens":128,"temperature":0}'
+```
+
+On Windows, use `Invoke-RestMethod http://127.0.0.1:8080/v1/models` to check the server.
+Press Ctrl+C to stop. For direct token input, see the
+[native Metal CLI](#qwen4-on-metal-with-mtp) and [CUDA options](docs/QWEN4_POLY.md#automatic-cuda-settings).
+
+---
+
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
 
-**Windows CUDA** · [Run Qwen4 on 8 GB VRAM and 16 GB RAM](#qwen4-on-windows-with-8-gb-vram-and-16-gb-ram)
+**Windows CUDA** · [Run Qwen4 on 8 GB VRAM and 16 GB RAM](#qwen4-cuda-results)
 
 **Apple Silicon** · [Run Qwen4-35B-A3B with Metal and MTP](#qwen4-on-metal-with-mtp)
 
@@ -66,34 +128,44 @@ PolyStrata was created by [VecSzn](https://github.com/VecSzn).
 PolyStrata is built on [Strata](https://github.com/Niko1221/Strata) by Niko1221.
 Why it is a separate repo, AMD and smaller cards, fine-tunes and other questions: [FAQ](docs/FAQ.md).
 
-## Qwen4 on Windows with 8 GB VRAM and 16 GB RAM
+<a id="qwen4-on-windows-with-8-gb-vram-and-16-gb-ram"></a>
 
-For **Qwen4-35B-A3B**, choose the `qwen4-poly` engine and AtomicChat
-`AD-IQ2_XS`. Run this in PowerShell from a checkout containing the
-[automatic CUDA settings](docs/QWEN4_POLY.md#automatic-cuda-settings).
-Setup builds from source and downloads the 24.23 GB model. Allow extra
-disk space for the build. An SSD helps when weights have to come from disk.
+## Qwen4 CUDA results
+
+**Start with IQ2 on an 8 GB GPU and 16 GB of system RAM.** On the Legion
+it generated 62.8 tokens/s after a 2K prompt and 58.5 after 32K. IQ3 and
+Compact also ran on the same machine. An SSD helps when weights spill to disk.
+
+To update an existing Windows install and allow room for a 32K prompt plus
+output, run this from the repository root in PowerShell.
 
 ```powershell
 .\START-HERE.bat --setup --family qwen4-poly --model AD-IQ2_XS --context 33792 --yes
 ```
 
-Fresh single-GPU CUDA installs use automatic placement across Qwen4-35B-A3B
-quantizations. Leave the RAM budget on Auto. The worker sizes the expert cache
-to available memory and can read weights from disk. A larger file can still
-be slow when RAM is tight. Start with IQ2 on a 16 GB PC.
+Each pair shows **2K / 32K input tokens**. Both laptops ran Windows with
+automatic placement and embedded MTP.
 
-Look for `automatic embedded MTP` when the worker detects the draft block.
-An existing expert profile takes precedence over the built-in starting profile.
-If an older configuration disabled drafting, add `--mtp on` to setup.
+| GPU and system RAM | AtomicChat file | Decode, tokens/s | First token, seconds |
+|---|---|---:|---:|
+| RTX 4070 Laptop 8 GB · 16 GB RAM | IQ2_XS | 62.8 / 58.5 | 2.55 / 31.85 |
+| RTX 4070 Laptop 8 GB · 16 GB RAM | IQ3_S | 39.7 / 37.6 | 3.24 / 27.80 |
+| RTX 4070 Laptop 8 GB · 16 GB RAM | Q4_K_M-Compact | 31.4 / 27.1 | 4.32 / 29.16 |
+| RTX 5090 Laptop 24 GB · 32 GB RAM | IQ2_XS | 158.6 / 154.6 | 1.72 / 11.53 |
+| RTX 5090 Laptop 24 GB · 32 GB RAM | IQ3_S | 151.6 / 156.5 | 1.37 / 9.29 |
+| RTX 5090 Laptop 24 GB · 32 GB RAM | Q4_K_M-Compact | 142.8 / 121.5 | 1.64 / 10.54 |
 
-On a Legion with an RTX 4070 Laptop, i7-14700HX and Windows limited to
-16 GB RAM, the native worker generated **61.6 tokens/s after 2K input tokens**
-and **59.1 tokens/s after 32K**. Time to first token was **2.43 s** and
-**31.80 s**, excluding model loading. These are single runs of 128 output
-tokens. Available memory, CPU, storage and the prompt affect speed.
-See the [IQ2, IQ3 and Compact comparison on 8 and 24 GB GPUs](docs/QWEN4_POLY.md#cuda-auto-measurements)
-and [native worker instructions](docs/QWEN4_POLY.md#automatic-cuda-settings).
+These are single native worker runs at `3ecf0da55`, with 128 generated tokens
+and no prefix reuse. First-token time excludes model loading and tokenization.
+Prompts, available memory and the file cache affect both numbers.
+
+On the 24 GB GPU, all IQ2 and IQ3 experts fit in VRAM. Compact used CPU
+experts too. On both laptops the worker released GPU slots and reclaimed
+them when the VRAM budget grew, without restarting.
+
+[Prefill, memory and test conditions](docs/QWEN4_POLY.md#cuda-auto-measurements)
+· [Raw results](docs/qwen4-cuda-auto.csv)
+· [Native CUDA options](docs/QWEN4_POLY.md#automatic-cuda-settings)
 
 ## Qwen4 on Metal with MTP
 

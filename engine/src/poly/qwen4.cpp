@@ -31,7 +31,8 @@ constexpr size_t history = 9 * H + 2; // convolution and two previous token IDs
 bool Qwen4::cuda_defaults(const Shards& file, Options& o) {
     const char* enabled = std::getenv("STRATA_POLY_QWEN4_AUTO");
     if (!o.cli_kernel_defaults || o.dump || o.freeze_experts || o.lock_experts ||
-        o.defer_rank >= 0 || !o.layer_split.empty() || std::getenv("STRATA_GPU_EXPERTS") ||
+        o.defer_rank >= 0 || !o.layer_split.empty() ||
+        (!o.qwen4_cuda_fast && (std::getenv("STRATA_GPU_EXPERTS") || std::getenv("STRATA_FREEZE_EXPERTS"))) ||
         (enabled && std::strcmp(enabled, "0") == 0)) return false;
 
     // Placement also works for ordinary decode. Only drafting needs the extra block.
@@ -101,7 +102,8 @@ void Qwen4::load_geometry() {
         cudaDeviceProp prop{};
         ck(cudaGetDevice(&device), "Qwen4 device");
         ck(cudaGetDeviceProperties(&prop, device), "Qwen4 device properties");
-        if ((qwen4_auto_cuda_ && prop.major == 8 && prop.minor == 9) || (prop.major == 12 && prop.minor == 0)) {
+        if (opt_.qwen4_cuda_fast || (qwen4_auto_cuda_ && prop.major == 8 && prop.minor == 9) ||
+            (prop.major == 12 && prop.minor == 0)) {
             auto set_default = [](const char* key, const char* value) {
                 if (std::getenv(key)) return;
 #ifdef _WIN32
@@ -114,6 +116,9 @@ void Qwen4::load_geometry() {
             set_default("STRATA_EXP_MODE", "8");
         }
     }
+    if (opt_.qwen4_cuda_fast)
+        std::fprintf(stderr, "strata-poly: Qwen4 CUDA fast enabled (automatic experts, kernel defaults %s)\n",
+                     fast ? "supported" : "unavailable for this layout");
     const auto enabled = [fast](const char* name) {
         const char* value = std::getenv(name);
         return value ? std::strcmp(value, "1") == 0 : fast;

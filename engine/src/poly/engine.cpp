@@ -2729,6 +2729,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--qwen4-metal-fast requires balanced memory, Metal optimizations and live resizing");
     }
 #endif
+    if (o.qwen4_cuda_fast && (name != "qwen4exp" || o.freeze_experts || !o.gpu_experts))
+        throw std::runtime_error("--qwen4-cuda-fast requires Qwen4 and live GPU expert placement");
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
 #ifdef STRATA_POLY_QWEN4
@@ -4345,7 +4347,7 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     const bool use_expert_env = !opt_.qwen4_metal_fast;
 #else
-    constexpr bool use_expert_env = true;
+    const bool use_expert_env = !opt_.qwen4_cuda_fast;
 #endif
     freeze_experts_ = freeze_experts_asked_ =
         opt_.freeze_experts || (use_expert_env && std::getenv("STRATA_FREEZE_EXPERTS") != nullptr);

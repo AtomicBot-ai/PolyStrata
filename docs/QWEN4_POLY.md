@@ -5,7 +5,11 @@ Choose `--family qwen4-poly` for Poly's expert cache, CPU experts, growing KV ca
 conversations. They can read the same weights. Setup gives Poly its own tokenizer directory,
 expert profile and launch configuration.
 
-Use Apple Silicon with Metal or one NVIDIA GPU with CUDA. From the checkout, run
+For the local OpenAI API with MTP, use the [quick start](../README.md#atomic-engine-quick-start).
+Setup accepts `--qwen4-metal-fast` on Apple Silicon and `--qwen4-cuda-fast` on
+NVIDIA. Either option selects `qwen4-poly` and enables embedded MTP unless
+you explicitly turn it off. Ordinary CUDA setup lets the worker detect the draft block.
+Ordinary Metal setup keeps MTP off.
 
 ```sh
 python3 terminal/setup.py --family qwen4-poly --model AD-Q4_K_M-Compact --context 9216
@@ -402,6 +406,15 @@ grouped verification by default. Q8 stays packed. Q5_K expands to BF16 and
 Poly charges the extra memory before sizing the expert cache. Set
 `STRATA_POLY_QWEN4_CUDA_MIX=1` to keep Q5_K packed on smaller cards.
 To request MTP explicitly, use `--qwen4-mtp --window 2 --lookup 0`.
+
+For the native executable, add `--qwen4-cuda-fast` to use the same kernel
+defaults on other compatible CUDA cards. The RTX 4070 Laptop already gets
+these defaults in automatic mode.
+It ignores `STRATA_FREEZE_EXPERTS` and `STRATA_GPU_EXPERTS` so the expert
+cache can resize. Explicit kernel environment overrides still take precedence.
+The native fast flag allows automatic draft selection. Use `--no-draft`
+for ordinary decode. Native `--serve` reads token IDs
+on stdin. The setup commands above start the HTTP server.
 
 Set overrides before launch. The Qwen4 CUDA switches accept 0 to disable them.
 On sm_120 and in automatic mode on sm_89 the single-model executable defaults `STRATA_Q80_ROWS1=1`

@@ -569,6 +569,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if a.family == "qwen4-poly":
         args += S.qwen4_poly_args(draft_on, a.ple_io)
+        if getattr(a, "qwen4_metal_fast", False):
+            args.append("--qwen4-metal-fast")
     if draft:
         args += ["--draft-model", str(draft)]
     elif not draft_on and (d.get("draft") == "own" or fam.get("draft")):
@@ -587,6 +589,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     cfg["display_name"] = f"{fam['title']} {model}"
     if not draft_on:
         cfg["mtp"] = False
+    elif a.family == "qwen4-poly":
+        # An earlier --mtp off must not survive an explicit or fast-preset enable.
+        cfg["mtp"] = True
     for key in ("host", "api_key"):
         if getattr(a, key):
             cfg[key] = getattr(a, key)
@@ -754,6 +759,7 @@ def main(argv=None) -> int:
     ap.add_argument("--host")
     ap.add_argument("--api-key")
     ap.add_argument("--draft-vocab", choices=list(S.DRAFT_VOCABS))
+    ap.add_argument("--qwen4-metal-fast", action="store_true", help="run Qwen4 Poly with Metal optimizations and embedded MTP (disable with --mtp off)")
     ap.add_argument("--ple-io", choices=["auto", "mmap", "ram"], default="auto")
     ap.add_argument("--mtp", choices=["on", "off"])
     ap.add_argument("--no-browser", dest="browser", action="store_false", default=None)
@@ -776,6 +782,9 @@ def main(argv=None) -> int:
                          "slower; default: asked, yes)")
     P.add_arguments(ap)
     a, rest = ap.parse_known_args(argv)
+    if "--qwen4-cuda-fast" in rest:
+        ap.error("use --qwen4-metal-fast on a Mac")
+    S.qwen4_fast_setup(ap, a, "metal")
     if a.family in ("qwen4", "qwen4-poly") and a.model == "Q8_0":
         a.model = "Q8_0-Qwen4"
     if a.list_models:
