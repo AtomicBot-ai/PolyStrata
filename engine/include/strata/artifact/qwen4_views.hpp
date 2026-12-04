@@ -14,7 +14,7 @@ namespace strata {
 // Keep in sync with qwen4_views in terminal/tools/gguf_reader.py.
 template<class Tensor, class Size>
 void qwen4_views(std::vector<Tensor>& tensors, uint64_t blocks, uint64_t draft,
-                 uint64_t hc, uint64_t inner, Size bytes) {
+                 uint64_t hc, uint64_t inner, Size bytes, bool include_draft = false) {
     if (!blocks || draft >= blocks) throw std::runtime_error("GGUF: invalid qwen4exp.nextn_predict_layers");
     std::vector<Tensor> views;
     std::set<std::string> names;
@@ -27,7 +27,7 @@ void qwen4_views(std::vector<Tensor>& tensors, uint64_t blocks, uint64_t draft,
         const auto dot = t.name.find('.', 4);
         const auto layer = std::stoull(t.name.substr(4, dot - 4));
         if (layer >= blocks) throw std::runtime_error("GGUF: layer outside block_count: " + t.name);
-        if (layer >= blocks - draft) continue;
+        if (!include_draft && layer >= blocks - draft) continue;
         const auto prefix = t.name.substr(0, dot + 1);
         const auto key = t.name.substr(dot + 1);
         std::string first, second;

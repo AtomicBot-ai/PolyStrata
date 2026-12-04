@@ -183,6 +183,14 @@ int main(int argc, char** argv) {
         const auto* alpha = f.find("blk.0.ssm_alpha.weight");
         check(beta && alpha && beta->shape[1] == 48 && alpha->offset == beta->offset + 48 * 80 * 34 &&
               !f.find("blk.48.nextn.hnorm.weight"), "Q8_0 fused views use block bytes and omit the draft");
+        const auto second = d.path / "draft-tail.gguf";
+        fixture::write(second, {}, {{"blk.48.ssm_beta_alpha.weight", {2560, 96}, 8}});
+        const strata::GgufFile tail(second.string(), true, &f);
+        const auto* draft = tail.find("blk.48.ssm_alpha.weight");
+        check(draft && draft->shape[1] == 48 && tail.stored_tensor_count() == 1 &&
+              !tail.find("blk.48.ssm_beta_alpha.weight"), "opt-in draft views use the first shard metadata");
+        const strata::GgufFile trunk(second.string(), false, &f);
+        check(trunk.tensors().empty(), "default reader omits draft tensors on later shards too");
         uint8_t block[20] = {0, 0x38, 0, 0xbc, 0xf2}; // scale 0.5, minimum -1
         float row[32];
         strata::dequantize_q4_1(block, row);

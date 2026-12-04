@@ -408,8 +408,9 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t);
 
 class GgufFile {
 public:
-    explicit GgufFile(const std::string& path) : path_(path) {
-        try { open(); }
+    explicit GgufFile(const std::string& path, bool include_qwen4_draft = false,
+                      const GgufFile* metadata_shard = nullptr) : path_(path) {
+        try { open(include_qwen4_draft, metadata_shard); }
         catch (...) { close(); throw; }
     }
     ~GgufFile() { close(); }
@@ -452,7 +453,7 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
-    void open() {
+    void open(bool include_draft, const GgufFile* metadata_shard) {
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -488,7 +489,7 @@ private:
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
-        parse();
+        parse(include_draft, metadata_shard);
     }
     void close() {
 #ifdef _WIN32
@@ -501,7 +502,7 @@ private:
 #endif
     }
 
-    void parse() {
+    void parse(bool include_draft, const GgufFile* metadata_shard) {
         Cursor c(base_, size_);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
@@ -534,13 +535,15 @@ private:
             tensors_.push_back(std::move(t));
         }
         stored_count_ = n_tensors;
-        if (get("qwen4exp.nextn_predict_layers") || names.count("blk.0.hc_attn_down_inject.weight")) {
+        // Split directories can omit model metadata after the first shard.
+        const auto& meta = metadata_shard ? *metadata_shard : *this;
+        if (meta.get("qwen4exp.nextn_predict_layers") || names.count("blk.0.hc_attn_down_inject.weight")) {
             auto num = [&](const char* key) -> uint64_t {
-                const auto* v = get(std::string("qwen4exp.") + key);
+                const auto* v = meta.get(std::string("qwen4exp.") + key);
                 return v ? v->u : 0;
             };
             qwen4_views(tensors_, num("block_count"), num("nextn_predict_layers"),
-                        num("hyper_connection.count"), num("ssm.inner_size"), tensor_payload_bytes);
+                        num("hyper_connection.count"), num("ssm.inner_size"), tensor_payload_bytes, include_draft);
         }
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
@@ -602,7 +605,8 @@ class GgufModel {
 public:
     explicit GgufModel(const std::vector<std::string>& paths) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
-        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
+        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(
+            p, false, shards_.empty() ? nullptr : shards_.front().get()));
         validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {

@@ -126,8 +126,8 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 // metadata, and a tensor is in the file that lists it.
 class Shards {
 public:
-    explicit Shards(const std::string& path) {
-        files_.push_back(std::make_unique<GgufFile>(path));
+    explicit Shards(const std::string& path, bool include_qwen4_draft = false) {
+        files_.push_back(std::make_unique<GgufFile>(path, include_qwen4_draft));
         paths_.push_back(path);
         const MetaValue* no = files_[0]->get("split.no");
         const MetaValue* count = files_[0]->get("split.count");
@@ -145,7 +145,7 @@ public:
             const std::string base = path.substr(0, path.size() - len);
             for (int i = 2; i <= n; ++i) {
                 std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
-                files_.push_back(std::make_unique<GgufFile>(base + tail));
+                files_.push_back(std::make_unique<GgufFile>(base + tail, include_qwen4_draft, files_.front().get()));
                 paths_.push_back(base + tail);
             }
         }
