@@ -69,7 +69,7 @@ def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list
                    archs: tuple[int, ...] | None = None) -> list[str]:
     """The release's engine configure line (CMake defaults for everything it does not name)."""
     cu = cuda.as_posix()
-    args = ["-G", "Ninja", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
+    args = ["-G", "Ninja", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DSTRATA_ENABLE_CUDA=ON",
             "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON", *VARIANTS[variant][3],
             "-DCMAKE_CUDA_ARCHITECTURES=" + cuda_arch_list(archs or VARIANTS[variant][1]), "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cu,
             "-DCUDAToolkit_ROOT=" + cu]
@@ -173,6 +173,9 @@ def main(argv: list[str]) -> int:
 
     run([cmake, *configure_args(ENGINE_SRC, build, variant, cuda, extra, os.environ.get("STRATA_GGML_DIR", ""), archs)], env)
     targets = engine_targets(cmake, build, env)
+    include_poly = os.environ.get("STRATA_PACKAGE_POLY") == "1"
+    if include_poly:
+        targets.append("strata-poly")
     print("engine targets: " + " ".join(targets), flush=True)
     run([cmake, "--build", str(build), "-j", jobs, "--target", *targets], env)
 
@@ -183,6 +186,8 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
+        if include_poly:
+            shutil.copy2(build / "strata-poly.exe", stage)
         (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
                                                       "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
                                                       "portable": True}, indent=1), encoding="utf-8")
@@ -194,6 +199,8 @@ def main(argv: list[str]) -> int:
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
+        if include_poly:
+            cmd.extend(["--include", "strata-poly.exe"])
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

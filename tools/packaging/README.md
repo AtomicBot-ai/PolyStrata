@@ -94,3 +94,38 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 - **Mac packaging tests:** the first DMG self-test (8/8) and the engine's 17 kernel-parity suites ran on an Apple M4 GPU in a 16 GiB Mac, with service stand-ins for signing.
   Later inference measurements on larger Macs are in [MAC.md](../../docs/MAC.md).
 - **Intel Arc:** official since 0.1.40.2. The 2026-10 B70 tests used the source build, not the engine package. `sycl/setup_intel.py` (Docker) remains the source-build route.
+
+## Atomic fork engine releases
+
+In AtomicBot-ai/atomic-engine, pull requests that touch engine builds produce five downloadable native engine archives in
+the **Atomic engine archives** workflow. Each includes the engine, picture reader and runtime dependencies. The Mac Metal
+and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contain the original `strata` engine and cover older NVIDIA cards.
+Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.
+Model weights and Terminal are separate downloads.
+
+Run `make build` to queue a **signed draft pre-release** from remote `main`. The Make target creates a protected
+`atomic-v<engine version>-pre.<UTC timestamp>` tag. Use `make build REV=N` to choose a positive numeric revision.
+For a stable release, `make release REV=N` creates a protected `atomic-v<engine version>-r<N>` tag.
+Each tag pins one commit. Reusing an existing tag fails. To retry the same draft, rerun its workflow in Actions.
+Only repository administrators can create these tags under this fork's release rules.
+
+Both channels create a draft before signing. Once all five archives are ready, the workflow uploads them with
+`manifest.json` and `SHA256SUMS` and verifies the uploaded archives. Check that the **attach-assets** job passed
+before clicking **Publish release** in GitHub Releases. Preview drafts have the **Pre-release** flag. Stable drafts
+are ready to publish as regular releases.
+
+`make check-build` (or **Run workflow** on the `main` branch) queues unsigned Actions artifacts.
+`make status` lists recent engine runs. Configure `codesign` to accept only protected `atomic-v*` tags. It uses the existing Atomic
+`APPLE_CERTIFICATE` (base64 PKCS#12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_ID` and `APPLE_PASSWORD` secrets,
+and the `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_KEY_VAULT` and `AZURE_CODESIGN_CERT` variables. Azure federates
+the repository's OIDC subject for this environment. Only tagged releases sign binaries and submit the Mac code to Apple's notary service.
+
+Download `manifest.json` from the GitHub Release to select a target and find its asset name, engine version, source commit,
+executable paths, byte length and SHA-256. `SHA256SUMS` covers the same final archives. Each archive unpacks directly into
+the engine directory. Development checks build and inspect packages without loading models. Real inference on supported
+hardware is a separate pre-release check.
+
+Atomic CI caches C and C++ compilation and, on NVIDIA targets, CUDA compilation for the engines and picture reader.
+Each platform, architecture and compiler toolchain has its own GitHub Actions cache. A new source commit can reuse
+unchanged objects from earlier builds. The **Set up compiler cache** post-step reports hits and misses per build.
+Linking, packaging, signing and archive verification still run on the resulting binaries.
