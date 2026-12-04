@@ -5,7 +5,7 @@
 namespace strata::poly {
 struct Q4Args {
     const void* p[6];
-    int op, n;
+    int op, n, pos=0, stride=0; float theta=0;
 };
 inline void q4_run(void* stream, unsigned groups, Q4Args a) {
     for (auto& p : a.p) if (p) {
@@ -25,7 +25,7 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 }
 #else
 namespace strata::poly {
-struct Q4Args { const void* p[6]; int op, n; };
+struct Q4Args { const void* p[6]; int op, n, pos=0, stride=0; float theta=0; };
 void q4_run(void* stream, unsigned groups, Q4Args a);
 }
 #endif

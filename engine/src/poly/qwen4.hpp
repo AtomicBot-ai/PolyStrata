@@ -4,6 +4,9 @@
 namespace strata::poly {
 class Qwen4 final : public Qwen35 {
 public:
+    size_t card_row_bytes() const override;
+    void save_card_rows(int64_t, int64_t, uint8_t*) override;
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override;
     bool sees() const override { return false; }
 private:
     bool hyper_connections() const override { return true; }
@@ -14,6 +17,11 @@ private:
     void load_geometry() override;
     void begin_pass() override;
     void load_layer(int) override;
+    void alloc_caches() override;
+    void sparse_attention(int, int, int);
+    struct Index { Dev q,k,qn,kn; float* rows=nullptr; };
+    std::vector<Index> index_;
+    float* selection_;
     void assign_scratch() override;
     void layer_head(Layer&, int, int) override;
     void layer_tail(Layer&, int, int) override;

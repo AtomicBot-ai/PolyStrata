@@ -1,5 +1,6 @@
 #include "qwen4_ops.hpp"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cstring>
 namespace strata::poly::q4_device {
 #include "../../metal/src/poly/qwen4.metal"

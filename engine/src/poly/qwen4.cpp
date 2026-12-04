@@ -1,5 +1,6 @@
 #include "qwen4.hpp"
 #include "runtime.hpp"
+#include "strata/poly/kernels.hpp"
 #include "qwen4_ops.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -21,7 +22,8 @@ void Qwen4::load_geometry() {
         shape_i("ple.conv_kernel") != 4 || shape_i("ple.ngram_size") != 3 ||
         shape_i("ple.eos_token_id") != 248044 || shape_i("attention.indexer.top_k") != 2048)
         throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
-    if (opt_.max_context > 2048) throw std::runtime_error("Qwen4 sparse attention requires a QSA index beyond 2048 tokens");
+    if (shape_i("attention.indexer.head_count")!=4 || shape_i("attention.indexer.key_length")!=128)
+        throw std::runtime_error("invalid Qwen4 indexer dimensions");
     auto read = [&](const char* key, auto& out) {
         const auto* v = meta_in(*gg_, key);
         if (!v || v->items.size() != std::size(out)) throw std::runtime_error(std::string("bad ") + key);
@@ -50,6 +52,7 @@ void Qwen4::load_geometry() {
 void Qwen4::begin_pass() {
     Qwen35::begin_pass();
     mixes_.resize(layers_.size());
+    index_.resize(layers_.size());
 }
 
 void Qwen4::load_layer(int il) {
@@ -68,6 +71,13 @@ void Qwen4::load_layer(int il) {
     };
     load(mixes_[il].attention,blk(il,"hc_attn_"),true);
     load(mixes_[il].ffn,blk(il,"hc_ffn_"),true);
+    if (!blocks_[il].gdn) {
+        auto& idx=index_[il];
+        idx.q=get(blk(il,"indexer.q_proj"),E,512,kAnyMat);
+        idx.k=get(blk(il,"indexer.k_proj"),E,128,kAnyMat);
+        idx.qn=get(blk(il,"indexer.q_norm"),128);
+        idx.kn=get(blk(il,"indexer.k_norm"),128);
+    }
     if (il==0) load(head_,"output_hc_",false);
     if (il==1) {
         key_=get("blk.1.ple_key",E,H,kAnyMat);
@@ -82,6 +92,10 @@ void Qwen4::load_layer(int il) {
 void Qwen4::assign_scratch() {
     Qwen35::assign_scratch();
     const size_t n=buf_rows_;
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced) score_=fbuf(size_t(chunk_)*16*opt_.max_context);
+#endif
+    selection_=fbuf(n*((opt_.max_context+3)/4));
     norm_=fbuf(n*H); gate_=fbuf(n*H); low_=fbuf(n*256); inject_=fbuf(n*4);
     emb_=fbuf(n*E); value_buf_=fbuf(n*E); gated_=fbuf(n*H);
 }
@@ -153,7 +167,7 @@ void Qwen4::layer_head(Layer& l,int il,int n) {
     kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
     auto& b=blocks_[il];
     if (b.gdn) gdn(b,n);
-    else attn(b,il,pos_,n);
+    else sparse_attention(il,int(pos_),n);
     q4_run(st_,4*n,{{r_,inject_,ao_},3,n});
     mix(mixes_[il].ffn,r_,n,xn_);
     kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
@@ -162,4 +176,57 @@ void Qwen4::layer_head(Layer& l,int il,int n) {
 
 void Qwen4::layer_tail(Layer&,int,int n) { q4_run(st_,4*n,{{r_,inject_,fo_},3,n}); }
 void Qwen4::output_rows(int first,int n,float* h) { mix(head_,r_+size_t(first)*H,n,h); }
+
+void Qwen4::alloc_caches() {
+    Qwen35::alloc_caches();
+    for (size_t il=0;il<index_.size();++il)
+        if (!blocks_[il].gdn) index_[il].rows=static_cast<float*>(kv_alloc(256*sizeof(float),1));
+}
+
+size_t Qwen4::card_row_bytes() const {
+    return Qwen35::card_row_bytes()+size_t(n_attn_)*256*sizeof(float);
+}
+
+void Qwen4::save_card_rows(int64_t first,int64_t n,uint8_t* dst) {
+    Qwen35::save_card_rows(first,n,dst);
+    dst+=n*Qwen35::card_row_bytes();
+    for (auto& idx:index_) if (idx.rows && n) {
+        ck(cudaMemcpy(dst,idx.rows+first*256,n*256*sizeof(float),cudaMemcpyDeviceToHost),"save QSA");
+        dst+=n*256*sizeof(float);
+    }
+}
+
+void Qwen4::load_card_rows(const uint8_t* src,int64_t from,int64_t count,int64_t first,int64_t n) {
+    Qwen35::load_card_rows(src,from,count,first,n);
+    src+=count*Qwen35::card_row_bytes();
+    for (auto& idx:index_) if (idx.rows && n) {
+        ck(cudaMemcpy(idx.rows+first*256,src+(first-from)*256*sizeof(float),n*256*sizeof(float),cudaMemcpyHostToDevice),"load QSA");
+        src+=count*256*sizeof(float);
+    }
+}
+
+void Qwen4::sparse_attention(int il,int pos,int n) {
+    auto& idx=index_[il];
+    auto& b=blocks_[il];
+    lin(idx.k,xn_,low_,n,xq_);
+    q4_run(st_,n,{{low_,idx.rows},6,n,pos});
+    q4_run(st_,n,{{idx.rows,fp(idx.kn)},7,n,pos,0,theta_scale_});
+    // Up to 512 previous pools plus the current tail, every causal key is live.
+    if (pos+n<=2052) return attn(b,il,pos,n);
+    lin(idx.q,xn_,norm_,n,xq_);
+    head_norm_rope(norm_,128,fp(idx.qn),gate_,128,4,64,theta_scale_,pos,n,rms_eps_,st_);
+    const int stride=pos+n, pools=(stride+3)/4;
+    q4_run(st_,n*pools,{{gate_,idx.rows,selection_},8,n,pos,pools});
+    q4_run(st_,n,{{selection_},9,n,pos,pools});
+    lin(b.wq,xn_,qg_,n,xq_);
+    head_norm_rope(qg_,512,fp(b.q_norm),q_,256,16,64,theta_scale_,pos,n,rms_eps_,st_);
+    attn_store(b,pos,n);
+    for (int at=0;at<n;at+=chunk_) {
+        int m=std::min(n-at,chunk_);
+        q4_run(st_,m*16*((stride+7)/8),{{q_+at*4096,b.keys,selection_+at*pools,score_},10,m,pos+at,stride});
+        q4_run(st_,m*16,{{score_,b.vals,att_+at*4096},11,m,pos+at,stride});
+    }
+    mul_sigmoid(att_,qg_+256,256,n*16,512,false,st_);
+    lin(b.wo,att_,ao_,n);
+}
 }
