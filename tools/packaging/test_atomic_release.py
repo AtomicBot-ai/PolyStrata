@@ -75,6 +75,8 @@ class AtomicReleaseTests(unittest.TestCase):
         release.pack(self.src, target, self.out, self.revision)
         row = json.loads(next(self.out.glob("*.json")).read_text())
         archive = self.out / row["filename"]
+        suffix = ".zip" if target.startswith("windows") else ".tar.gz"
+        self.assertEqual(archive.name, f"atomic-engine-{self.version}-{target}{suffix}")
         self.assertEqual(row["sha256"], release.engine.sha256(archive))
         self.assertEqual(row["executable_paths"], release.programs(target))
         shutil.unpack_archive(archive, self.root / "moved")

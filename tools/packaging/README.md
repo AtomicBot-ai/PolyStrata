@@ -103,6 +103,9 @@ and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contai
 Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.
 Model weights and Terminal are separate downloads.
 
+Release archives use `atomic-engine-<version>-<target>.zip` on Windows and
+`atomic-engine-<version>-<target>.tar.gz` on macOS and Linux.
+
 Run `make build` to queue a **signed draft pre-release** from remote `main`. The Make target creates a protected
 `atomic-v<engine version>-pre.<UTC timestamp>` tag. Use `make build REV=N` to choose a positive numeric revision.
 For a stable release, `make release REV=N` creates a protected `atomic-v<engine version>-r<N>` tag.
