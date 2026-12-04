@@ -1,0 +1,39 @@
+"""Qwen4 Poly uses the same pinned weights and a separate runtime configuration."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import setup
+
+
+class Qwen4Poly(unittest.TestCase):
+    def test_catalog(self):
+        original = setup.FAMILIES["qwen4"]
+        poly = setup.FAMILIES["qwen4-poly"]
+        self.assertEqual(poly["engine"], "poly")
+        self.assertNotEqual(original.get("engine"), "poly")
+        self.assertNotEqual(original["tag"], poly["tag"])
+        self.assertEqual(poly["hf"], original["hf"])
+        self.assertEqual(set(poly["models"]), set(setup.family_models("qwen4")))
+        files = []
+        for name in poly["models"]:
+            for i in range(1, setup.model_shards(poly, name) + 1):
+                file = setup.model_file(poly, name, i)
+                self.assertEqual(file, setup.model_file(original, name, i))
+                files.append(file)
+        self.assertCountEqual(files, setup.QWEN4_FILES)
+
+    def test_embedded_only(self):
+        for mode in ("auto", "mmap", "ram"):
+            for mtp in (False, True):
+                args = setup.qwen4_poly_args(mtp, mode)
+                self.assertEqual("--qwen4-mtp" in args, mtp)
+                self.assertNotIn("--draft-model", args)
+                self.assertEqual(args[args.index("--window")+1], "2" if mtp else "1")
+                self.assertEqual(args[args.index("--lookup")+1], "0")
+                self.assertEqual(args[args.index("--ple-io")+1], mode)
+
+
+if __name__ == "__main__":
+    unittest.main()

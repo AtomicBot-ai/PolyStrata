@@ -1,13 +1,32 @@
 #pragma once
+namespace strata::poly {
+// Operation numbers are the dispatch ABI shared with qwen4.metal.
+enum class Q4Op : int {
+    StreamNorm = 0,
+    LowSilu = 1,
+    MixStreams = 2,
+    Inject = 3,
+    PleGate = 4,
+    PleConv = 5,
+    StoreIndex = 6,
+    PoolIndex = 7,
+    ScorePools = 8,
+    SelectPools = 9,
+    ScoreKeys = 10,
+    SumValues = 11,
+    JoinDraft = 12,
+};
+struct Q4Args {
+    const void* p[6];
+    Q4Op op;
+    int n, pos = 0, stride = 0;
+    float theta = 0;
+};
+} // namespace strata::poly
 #ifdef STRATA_GPU_METAL
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/launch.hpp"
 namespace strata::poly {
-struct Q4Args {
-    const void* p[6];
-    int op, n, pos = 0, stride = 0;
-    float theta = 0;
-};
 inline void q4_run(void* stream, unsigned groups, Q4Args a) {
     for (auto& p : a.p)
         if (p) {
@@ -30,11 +49,6 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 } // namespace strata::poly
 #else
 namespace strata::poly {
-struct Q4Args {
-    const void* p[6];
-    int op, n, pos = 0, stride = 0;
-    float theta = 0;
-};
 void q4_run(void* stream, unsigned groups, Q4Args a);
 } // namespace strata::poly
 #endif

@@ -61,10 +61,10 @@ ENTRY {
             for (unsigned j = i; j < 2048; j += 256)
                 a.z[base + j] = a.w[t * 2048 + j] / (1.f + exp(-g));
         }
-    } else if (a.op == 1) {
+    } else if (a.op == 1) { // LowSilu
         float x = .25f * a.x[b * 256 + i];
         a.x[b * 256 + i] = x / (1.f + exp(-x));
-    } else if (a.op == 2) {
+    } else if (a.op == 2) { // MixStreams
         for (unsigned j = i; j < 2048; j += 256) {
             float s = 0;
             for (unsigned k = 0; k < 4; ++k) {
@@ -73,11 +73,11 @@ ENTRY {
             }
             a.z[b * 2048 + j] = .25f * s;
         }
-    } else if (a.op == 3) {
+    } else if (a.op == 3) { // Inject
         float s = 2.f / (1.f + exp(-.25f * a.y[b]));
         for (unsigned j = i; j < 2048; j += 256)
             a.x[base + j] += s * a.z[t * 2048 + j];
-    } else if (a.op == 5) {
+    } else if (a.op == 5) { // PleConv
         // Dilated causal convolution. Each lane owns its channel's nine samples.
         unsigned j = b * 256 + i;
         for (int r = 0; r < a.n; ++r) {
@@ -89,11 +89,11 @@ ENTRY {
             a.u[8 * 8192 + j] = a.y[r * 8192 + j];
             a.x[r * 8192 + j] += a.z[r * 8192 + j] + sum / (1.f + exp(-sum));
         }
-    } else if (a.op == 6) {
+    } else if (a.op == 6) { // StoreIndex
         // Keep the raw keys. A rejected token can complete a pool, but its
         // summary is invisible until the replacement fourth key overwrites it.
         a.y[(a.pos + b) * 256 + i] = i < 128 ? float(HALF(a.x[b * 128 + i])) : 0.f;
-    } else if (a.op == 7) {
+    } else if (a.op == 7) { // PoolIndex
         unsigned end = a.pos + b;
         if ((end & 3) != 3)
             return;
@@ -122,7 +122,7 @@ ENTRY {
             }
             a.x[end * 256 + 128 + i] = y;
         }
-    } else if (a.op == 8) {
+    } else if (a.op == 8) { // ScorePools
         // Sum the four rectified index scores. The common positive scale
         // cancels in top-k. The current pool always attends causally.
         unsigned row = b / a.stride, pool = b % a.stride;
@@ -139,7 +139,7 @@ ENTRY {
         SYNC;
         if (!i)
             a.z[b] = tmp[0] + tmp[1] + tmp[2] + tmp[3];
-    } else if (a.op == 9) {
+    } else if (a.op == 9) { // SelectPools
         // Nonnegative float bit patterns sort in unsigned order. Resolve
         // ties by pool index so that exactly 512 complete pools survive.
         unsigned count = (a.pos + b) / 4;
@@ -177,7 +177,7 @@ ENTRY {
                     --rank;
             }
         }
-    } else if (a.op == 10) {
+    } else if (a.op == 10) { // ScoreKeys
         unsigned tiles = (a.stride + 7) / 8, head = b / tiles, row = head / 16;
         unsigned cell = (b % tiles) * 8 + i / 32, lane = i % 32;
         if (cell > a.pos + row)
@@ -192,12 +192,12 @@ ENTRY {
         dot = WARP_SUM(dot);
         if (!lane)
             a.w[head * a.stride + cell] = live ? dot / 16.f : -INFINITY;
-    } else if (a.op == 12) {
+    } else if (a.op == 12) { // JoinDraft
         for (unsigned j = i; j < 2048; j += 256) {
             a.z[b * 4096 + j] = a.x[t * 2048 + j];
             a.z[b * 4096 + 2048 + j] = a.y[base + j];
         }
-    } else if (a.op == 11) {
+    } else if (a.op == 11) { // SumValues
         unsigned count = a.pos + b / 16 + 1;
         PTR float* scores = a.x + b * a.stride;
         PTR HALF* vals = (PTR HALF*)a.y;

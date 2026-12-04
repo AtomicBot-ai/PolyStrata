@@ -48,6 +48,18 @@ void Qwen4::load_geometry() {
         for (size_t i = 0; i < std::size(out); ++i)
             out[i] = v->items[i].u;
     };
+    uint64_t ple_layers[1], ratios[41], recurrent[41];
+    read("ple.layers", ple_layers);
+    read("attention.compress_ratios", ratios);
+    read("attention.recurrent_layers", recurrent);
+    if (ple_layers[0] != 1 || shape_i("ple.heads_per_ngram") != 8 ||
+        shape_i("embedding_length_per_layer_input") != 128 || shape_i("nextn_predict_layers") != 1)
+        throw std::runtime_error("unexpected Qwen4 PLE or draft layout");
+    for (int il = 0; il <= n_layer_; ++il) {
+        const bool gdn_layer = il < n_layer_ && il % 4 != 3;
+        if (bool(recurrent[il]) != gdn_layer || ratios[il] != (gdn_layer ? 0u : 4u))
+            throw std::runtime_error("unexpected Qwen4 attention layout at layer " + std::to_string(il));
+    }
     read("ple.layer_multipliers", mult_);
     read("ple.head_vocab_sizes", vocab_);
     read("ple.head_offsets", offset_);
@@ -180,13 +192,13 @@ void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
 }
 
 void Qwen4::mix(const Mix& m, float* r, int n, float* out) {
-    q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, 0, n});
+    q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, Q4Op::StreamNorm, n});
     lin(m.down, norm_, low_, n);
     if (m.inject.p)
         lin(m.inject, norm_, inject_, n);
-    q4_run(st_, n, {{low_}, 1, n});
+    q4_run(st_, n, {{low_}, Q4Op::LowSilu, n});
     lin(m.up, low_, gate_, n);
-    q4_run(st_, n, {{norm_, gate_, out}, 2, n});
+    q4_run(st_, n, {{norm_, gate_, out}, Q4Op::MixStreams, n});
 }
 
 void Qwen4::ple(int n) {
@@ -218,16 +230,18 @@ void Qwen4::ple(int n) {
     ck(cudaMemcpyAsync(emb_, host_.data(), size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE rows");
     lin(key_, emb_, gate_, n);
     lin(value_, emb_, value_buf_, n);
-    q4_run(st_, 4 * n, {{gate_, fp(kn_), gate_}, 0, n});
-    q4_run(st_, 4 * n, {{r_, fp(qn_), norm_}, 0, n});
-    q4_run(st_, 4 * n, {{gate_, norm_, gated_, value_buf_}, 4, n});
-    q4_run(st_, 4 * n, {{gated_, fp(cn_), norm_}, 0, n});
+    q4_run(st_, 4 * n, {{gate_, fp(kn_), gate_}, Q4Op::StreamNorm, n});
+    q4_run(st_, 4 * n, {{r_, fp(qn_), norm_}, Q4Op::StreamNorm, n});
+    q4_run(st_, 4 * n, {{gate_, norm_, gated_, value_buf_}, Q4Op::PleGate, n});
+    q4_run(st_, 4 * n, {{gated_, fp(cn_), norm_}, Q4Op::StreamNorm, n});
     int start = 0, snap = 0;
     for (int i = 0; i < n; ++i) {
         bool keep = i < 32 && (snap_bits_ & (1u << i));
         if (!keep && i != n - 1)
             continue;
-        q4_run(st_, 32, {{r_ + start * H, norm_ + start * H, gated_ + start * H, fp(conv_), past}, 5, i + 1 - start});
+        q4_run(
+            st_, 32,
+            {{r_ + start * H, norm_ + start * H, gated_ + start * H, fp(conv_), past}, Q4Op::PleConv, i + 1 - start});
         ck(cudaMemcpyAsync(ids, tail + 2 * i, 2 * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE token IDs");
         if (keep)
             ck(cudaMemcpyAsync(snap_at_ + rec_n_ * (snap++) + off, past, history * sizeof(float),
@@ -238,23 +252,28 @@ void Qwen4::ple(int n) {
 }
 
 void Qwen4::layer_head(Layer& l, int il, int n) {
-    if (il == 1)
+    if (il == 1) {
         ple(n);
+        dbg("ple", il, r_, H);
+    }
     mix(mixes_[il].attention, r_, n, xn_);
+    dbg("hc_attn", il, xn_, E);
     kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
     auto& b = blocks_[il];
     if (b.gdn)
         gdn(b, n);
     else
         sparse_attention(il, int(pos_), n);
-    q4_run(st_, 4 * n, {{r_, inject_, ao_}, 3, n});
+    dbg(b.gdn ? "gdn" : "qsa", il, ao_, E);
+    q4_run(st_, 4 * n, {{r_, inject_, ao_}, Q4Op::Inject, n});
     mix(mixes_[il].ffn, r_, n, xn_);
+    dbg("hc_ffn", il, xn_, E);
     kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
     if (!batched(l, n))
         moe_router(l, n);
 }
 
-void Qwen4::layer_tail(Layer&, int, int n) { q4_run(st_, 4 * n, {{r_, inject_, fo_}, 3, n}); }
+void Qwen4::layer_tail(Layer&, int, int n) { q4_run(st_, 4 * n, {{r_, inject_, fo_}, Q4Op::Inject, n}); }
 void Qwen4::output_rows(int first, int n, float* h) {
     float* residual = r_ + size_t(first) * H;
     // Verification can reject the second token. Store both pre-head residuals
@@ -277,8 +296,8 @@ void Qwen4::load_drafter() {
 void Qwen4::project_draft(const int32_t* tokens, int first, int n) {
     draft_embeddings(tokens, pos_ + first, n);
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
-    q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, 0, n});
-    q4_run(st_, 4 * n, {{emb_, norm_, joined_}, 12, n});
+    q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});
+    q4_run(st_, 4 * n, {{emb_, norm_, joined_}, Q4Op::JoinDraft, n});
     // Each stream projects independently. Bound each call by the MMQ scratch row count.
     for (int at = 0; at < 4 * n; at += n)
         lin(d_proj_, joined_ + size_t(at) * 2 * E, r_ + size_t(at) * E, n);
@@ -299,7 +318,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     if (i)
         throw std::logic_error("Qwen4 accepts one draft candidate");
     project_draft(&token, 0, 1);
-    q4_run(st_, 4, {{r_, inject_, ao_}, 3, 1});
+    q4_run(st_, 4, {{r_, inject_, ao_}, Q4Op::Inject, 1});
     mix(mixes_[n_layer_].ffn, r_, 1, xn_);
     kernels::native_quantize_q8_1(xn_, xq_, E, 1, st_);
     auto& l = layers_[n_layer_];
@@ -350,24 +369,24 @@ void Qwen4::sparse_attention(int il, int pos, int n) {
     auto& idx = index_[il];
     auto& b = blocks_[il];
     lin(idx.k, xn_, low_, n, xq_);
-    q4_run(st_, n, {{low_, idx.rows}, 6, n, pos});
-    q4_run(st_, n, {{idx.rows, fp(idx.kn)}, 7, n, pos, 0, theta_scale_});
+    q4_run(st_, n, {{low_, idx.rows}, Q4Op::StoreIndex, n, pos});
+    q4_run(st_, n, {{idx.rows, fp(idx.kn)}, Q4Op::PoolIndex, n, pos, 0, theta_scale_});
     // Up to 512 previous pools plus the current tail, every causal key is live.
     if (pos + n <= 2052)
         return attn(b, il, pos, n);
     lin(idx.q, xn_, norm_, n, xq_);
     head_norm_rope(norm_, 128, fp(idx.qn), gate_, 128, 4, 64, theta_scale_, pos, n, rms_eps_, st_);
     const int stride = pos + n, pools = (stride + 3) / 4;
-    q4_run(st_, n * pools, {{gate_, idx.rows, selection_}, 8, n, pos, pools});
-    q4_run(st_, n, {{selection_}, 9, n, pos, pools});
+    q4_run(st_, n * pools, {{gate_, idx.rows, selection_}, Q4Op::ScorePools, n, pos, pools});
+    q4_run(st_, n, {{selection_}, Q4Op::SelectPools, n, pos, pools});
     lin(b.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 512, fp(b.q_norm), q_, 256, 16, 64, theta_scale_, pos, n, rms_eps_, st_);
     attn_store(b, pos, n);
     for (int at = 0; at < n; at += chunk_) {
         int m = std::min(n - at, chunk_);
         q4_run(st_, m * 16 * ((stride + 7) / 8),
-               {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, 10, m, pos + at, stride});
-        q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, 11, m, pos + at, stride});
+               {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, Q4Op::ScoreKeys, m, pos + at, stride});
+        q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, Q4Op::SumValues, m, pos + at, stride});
     }
     mul_sigmoid(att_, qg_ + 256, 256, n * 16, 512, false, st_);
     lin(b.wo, att_, ao_, n);

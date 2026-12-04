@@ -12,6 +12,7 @@ a second machine, a Windows laptop whose card has 8 GB.
 
 | Model | Architecture | Engine | File it was checked with | Guesses ahead |
 | --- | --- | --- | --- | --- |
+| [Qwen4-35B-A3B](QWEN4_POLY.md) | `qwen4exp` | `strata-poly` with `--family qwen4-poly` | AtomicChat Compact and IQ2_XS | optional embedded MTP |
 | Qwen3.8-Flash-Next and fine-tunes | `qwen4exp` | `strata` | the packs setup builds | separate MTP model |
 | GLM 5.3 Flash | `glm5-next` | `strata-poly` | GSQ-RCO 3.0bit, REAP50-Q3_K_M, UD-IQ2_XXS | draft block |
 | Qwen3.6-35B-A3B | `qwen35moe` | `strata-poly` | Unsloth UD-Q3_K_M, UD-Q2_K_XL and UD-Q4_K_M, 12.6 to 22.7 GB | draft block in the file |
