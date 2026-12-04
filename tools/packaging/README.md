@@ -97,7 +97,7 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 
 ## Atomic fork engine releases
 
-In AtomicBot-ai/PolyStrata, pull requests that touch engine builds produce five downloadable native engine archives in
+In AtomicBot-ai/atomic-engine, pull requests that touch engine builds produce five downloadable native engine archives in
 the **Atomic engine archives** workflow. Each includes the engine, picture reader and runtime dependencies. The Mac Metal
 and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contain the original `strata` engine and cover older NVIDIA cards.
 Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.

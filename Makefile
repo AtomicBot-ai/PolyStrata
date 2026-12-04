@@ -1,5 +1,5 @@
 # Queue GitHub-hosted engine builds from any checkout with an authenticated gh CLI.
-REPO := AtomicBot-ai/PolyStrata
+REPO := AtomicBot-ai/atomic-engine
 WORKFLOW := atomic-engines.yml
 export REV
 

@@ -56,7 +56,7 @@ jobs:
 
   draft:
     needs: source
-    if: github.repository == 'AtomicBot-ai/PolyStrata' && github.ref_type == 'tag' && github.event_name != 'pull_request'
+    if: github.repository_id == '1480428817' && github.repository_owner_id == '259533419' && github.ref_type == 'tag' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
