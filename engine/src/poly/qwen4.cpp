@@ -60,6 +60,14 @@ void Qwen4::load_geometry() {
     pass_replay_ = !opt_.draft && cuda_attention_ && pass && std::strcmp(pass, "1") == 0;
     const char* quant = std::getenv("STRATA_POLY_QWEN4_CUDA_QFUSE");
     fuse_quant_ = !opt_.draft && cuda_mix_ && quant && std::strcmp(quant, "1") == 0;
+    const char* mtp = std::getenv("STRATA_POLY_QWEN4_CUDA_MTP");
+    if (opt_.draft && cuda_attention_ && mtp && std::strcmp(mtp, "1") == 0) {
+        pass_replay_ = true;
+        fuse_quant_ = cuda_mix_;
+        // As in Strata's Verifier::init, select the staged BF16 read only
+        // after its on-device comparison against the plain kernel succeeds.
+        if (q5_mix && expand_mix_) kernels::fused_gr_check();
+    }
     if (q5_mix)
         std::fprintf(stderr, "strata-poly: Qwen4 Q5_K mixers %s, graphs %s, attention replay %s\n",
                      expand_mix_ ? "expanded to BF16" : "packed", opt_.graphs ? "on" : "off",
@@ -323,7 +331,7 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
             a.rs = gate_ + i * 4;
             a.inject_out = inject_ + i * 4;
             a.mixed = out + i * E;
-            if (n == 1 && mix_counts_ && m.inject.p && out == xn_) {
+            if (mix_counts_ && (n == 1 || staged_ids_) && m.inject.p && out == xn_) {
                 a.q8_cnt = mix_counts_;
                 a.q8_mixed = static_cast<uint8_t*>(xq_) + i * kernels::native_q8_1_bytes(E);
             }
@@ -399,17 +407,21 @@ float* Qwen4::prepare_ple(int n, float* ids) {
 }
 
 bool Qwen4::prepare_dynamic_pass(int n) {
-    if (!pass_replay_ || n != 1 || prefetch_k_ > 0 || snap_bits_ || kv_ring() || pos_ >= 2052 ||
+    // Only capture a pair with its normal first-row checkpoint. Its address
+    // and mask must be invariant for every replay of this two-row graph.
+    const bool pair = n == 2 && staged_ids_ && snap_bits_ == 1 && snap_at_ == snap_;
+    if (!pass_replay_ || (!pair && (n != 1 || snap_bits_)) || prefetch_k_ > 0 || kv_ring() || pos_ + n > 2052 ||
         (!all_cached() && !bell_))
         return false;
     for (int il = 0; il < n_layer_; ++il)
         if (layers_[il].moe && layers_[il].card != 1)
             return false;
-    // The whole graph consumes the gathered embedding at layer 1. Without
-    // snapshots the two history IDs can advance before the convolution.
+    // A pair must snapshot the first history before advancing to the second.
+    // Stage both on device so replay never captures a host buffer address.
     float* ids = state_ + Qwen35::recurrent_floats() + 9 * H;
-    float* tail = prepare_ple(1, ids);
-    ck(cudaMemcpyAsync(ids, tail, 2 * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE token IDs");
+    float* tail = prepare_ple(n, ids);
+    ck(cudaMemcpyAsync(pair ? staged_ids_ : ids, tail, 2 * n * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+       "PLE token IDs");
     return true;
 }
 
@@ -436,6 +448,9 @@ void Qwen4::ple(int n) {
             {{r_ + start * H, norm_ + start * H, gated_ + start * H, fp(conv_), past}, Q4Op::PleConv, i + 1 - start});
         if (!prepared)
             ck(cudaMemcpyAsync(ids, tail + 2 * i, 2 * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE token IDs");
+        else if (whole_rec_ && n == 2)
+            ck(cudaMemcpyAsync(ids, staged_ids_ + 2 * i, 2 * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "staged PLE token IDs");
         if (keep)
             ck(cudaMemcpyAsync(snap_at_ + rec_n_ * (snap++) + off, past, history * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
@@ -524,22 +539,24 @@ void Qwen4::load_drafter() {
     d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
 }
 
-void Qwen4::project_draft(const int32_t* tokens, int first, int n) {
-    draft_embeddings(tokens, pos_ + first, n);
+void Qwen4::project_draft(int first, int n, bool store_only) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
     q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});
     q4_run(st_, 4 * n, {{emb_, norm_, joined_}, Q4Op::JoinDraft, n});
     // Each stream projects independently. Bound each call by the MMQ scratch row count.
-    for (int at = 0; at < 4 * n; at += n)
-        lin(d_proj_, joined_ + size_t(at) * 2 * E, r_ + size_t(at) * E, n);
-    mix(mixes_[n_layer_].attention, r_, n, xn_);
-    kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
-    sparse_attention(n_layer_, int(pos_) + first, n);
+    const int batch = staged_ids_ && n == 1 && buf_rows_ >= 4 ? 4 : n;
+    for (int at = 0; at < 4 * n; at += batch)
+        lin(d_proj_, joined_ + size_t(at) * 2 * E, r_ + size_t(at) * E, batch);
+    if (!mix(mixes_[n_layer_].attention, r_, n, xn_))
+        kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+    sparse_attention(n_layer_, int(pos_) + first, n, store_only);
 }
 
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
-    if (first < n)
-        project_draft(tokens + first, first, n - first);
+    if (first < n) {
+        draft_embeddings(tokens + first, pos_ + first, n - first);
+        project_draft(first, n - first, staged_ids_ && !kv_ring());
+    }
     ck(cudaMemcpyAsync(hn_, hn_ + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
        "keep MTP residual");
     ahead_pos_ = -1;
@@ -548,25 +565,52 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
 void Qwen4::draft_step(int32_t token, int i) {
     if (i)
         throw std::logic_error("Qwen4 accepts one draft candidate");
-    project_draft(&token, 0, 1);
-    q4_run(st_, 4, {{r_, inject_, ao_}, Q4Op::Inject, 1});
-    mix(mixes_[n_layer_].ffn, r_, 1, xn_);
-    kernels::native_quantize_q8_1(xn_, xq_, E, 1, st_);
+    draft_embeddings(&token, pos_, 1);
     auto& l = layers_[n_layer_];
-    moe_router(l, 1);
-    ck(cudaEventRecord((cudaEvent_t)ev_, cs(st_)), "MTP router");
-    moe_shared(l, n_layer_, 1);
-    tok_ = nullptr;
-    if (moe(l, n_layer_, 1))
-        moe_add(1);
-    layer_tail(l, n_layer_, 1);
-    mix(draft_head_, r_, 1, xn_);
-    lin(output_, xn_, logits_, 1);
-    finish_logits(logits_, 1);
+    // The draft layer is outside the trunk slot table. Only use its own
+    // indirect table while every expert is resident. Refresh after a resize.
+    const bool resident = draft_slots_ && all_cached() && l.slot.size() == size_t(n_expert_) && !kv_ring() &&
+                          pos_ < 2052 && !opt_.dump && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
+                          kernels::native_mmvq_ids_supported((int) l.u_type) &&
+                          kernels::native_mmvq_ids_supported((int) l.d_type);
+    if (resident && last_draft_slots_ != l.slot) {
+        last_draft_slots_ = l.slot;
+        h2d(draft_slots_, last_draft_slots_.data(), last_draft_slots_.size() * sizeof(void*));
+    }
+    const auto step = [&] {
+        project_draft(0, 1, false);
+        q4_run(st_, 4, {{r_, inject_, ao_}, Q4Op::Inject, 1});
+        if (!mix(mixes_[n_layer_].ffn, r_, 1, xn_))
+            kernels::native_quantize_q8_1(xn_, xq_, E, 1, st_);
+        if (resident) {
+            shared_with_router(l, n_layer_, 1, true);
+            if (!moe_card(l, n_layer_, 1, false, -1, 0, false, draft_slots_))
+                throw std::logic_error("Qwen4 draft router unavailable");
+        } else {
+            moe_router(l, 1);
+            ck(cudaEventRecord((cudaEvent_t)ev_, cs(st_)), "MTP router");
+            moe_shared(l, n_layer_, 1);
+            tok_ = nullptr;
+            if (moe(l, n_layer_, 1)) moe_add(1);
+        }
+        layer_tail(l, n_layer_, 1);
+        mix(draft_head_, r_, 1, xn_);
+        lin(output_, xn_, logits_, 1);
+        finish_logits(logits_, 1);
+    };
+    if (resident) {
+        tok_ = nullptr;
+        replay_resident_draft(step);
+        stats_.gpu_experts += n_used_;
+    } else step();
 }
 
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
+    if (pass_replay_ && draft_) {
+        draft_slots_ = static_cast<void**>(dmalloc(n_expert_ * sizeof(void*), "Qwen4 draft slots"));
+        staged_ids_ = static_cast<float*>(dmalloc(4 * sizeof(float), "Qwen4 verification histories"));
+    }
     if (fuse_quant_) {
         // One counter per Q8 block. Strata's last writer resets each counter.
         constexpr size_t bytes = E / 32 * sizeof(unsigned);
@@ -610,7 +654,7 @@ bool Qwen4::replay_head(int il, int n) const {
     return layers_[il].fixed || (cuda_attention_ && !blocks_[il].gdn && kv_ring() == 0 && pos_ + n <= 2052);
 }
 
-void Qwen4::sparse_attention(int il, int pos, int n) {
+void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
     auto& idx = index_[il];
     auto& b = blocks_[il];
     lin(idx.k, xn_, low_, n, xq_);
@@ -621,6 +665,8 @@ void Qwen4::sparse_attention(int il, int pos, int n) {
     if (position || (pos + n) / 4 != pos / 4)
         q4_run(st_, n,
                {{idx.rows, fp(idx.kn), nullptr, nullptr, nullptr, position}, Q4Op::PoolIndex, n, pos, 0, theta_scale_});
+    // Accepted rows and prompt rows only populate the next draft's caches.
+    if (store_only) return attn_store(b, pos, n);
     const int stride = pos + n, pools = (stride + 3) / 4;
     const bool sparse = stride > 2052;
 #if defined(STRATA_GPU_METAL)

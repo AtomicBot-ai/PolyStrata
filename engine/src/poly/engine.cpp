@@ -7133,7 +7133,8 @@ bool Engine::card_moe(int n) {
 // moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
-bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
+bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur,
+                      const void* const* resident) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
@@ -7142,7 +7143,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     }
     L.card = 1;
     const int rr = n * n_used_;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const void* const* table = resident ? resident : d_slots_ + (size_t) il * n_expert_;
     [[maybe_unused]] const bool rings = bell_ && n >= 1;
 #if !defined(STRATA_GPU_METAL)
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
@@ -7209,7 +7210,8 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
+    return (n == 1 || (n == 2 && windowed_ && paired_bells()) || (ecard_ && n >= 1 && n <= kCpuRows)) &&
+           n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
 #endif
 }
@@ -9222,13 +9224,13 @@ void Engine::run(const int32_t* tokens, int n) {
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
-    // (picks_like_alone() implies the window is not on the card: card_moe(n) has neither the doorbell nor
-    // card_routes() for it.  Not in halves, whose two halves would share h_ids_: they need reads_by_layer(), which
-    // no family with the doorbell has.)
+    // A paired doorbell handles both rows together. Otherwise the two halves
+    // cannot share h_ids_, so only a whole window can reuse the card picks.
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_;
-    const bool like_alone = n > 1 && windowed_ && !halves && picks_like_alone();
+    const bool paired = n == 2 && paired_bells() && bell_on(n);
+    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !paired;
+    const bool like_alone = n > 1 && windowed_ && !halves && !paired && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -10943,18 +10945,26 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     picks_ = picks;
     float* h = draft_ ? draft_output() : xn_;
-    output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
-    finish_logits(wlogits_, t);
-    if (picks) {
-        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
-        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-    } else {
-        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-           "logits");
-    }
+    const auto tail = [&] {
+        output_rows(0, t, h);
+        lin(output_, h, wlogits_, t);
+        finish_logits(wlogits_, t);
+        if (picks) {
+            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+            ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+               "logits");
+        } else {
+            ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                               cs(st_)), "logits");
+        }
+    };
+    if (picks && draft_card_picks() && opt_.graphs && !opt_.dump && !prompt_scratch_) {
+        // Positive lengths are trunk passes. {0, nonnegative} is the draft.
+        void*& graph = passes_[{0, -t}];
+        if (!graph) graph = record(tail);
+        if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "verification logits graph");
+    } else tail();
+    if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     wait_decode("window", draft_);
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
@@ -11097,6 +11107,17 @@ void Engine::draft_step(int32_t token, int i) {
     head.n_out = draft_rows();
     lin(head, own, logits_, 1);
     finish_logits(logits_, 1);
+}
+
+// A draft is always one row. Zero cannot be a run() pass length. Sharing
+// passes_ also lets graph_room() reclaim this recording under VRAM pressure.
+void Engine::replay_resident_draft(const std::function<void()>& work) {
+    h_at_[0] = pos_;
+    h_at_[1] = turn(pos_);
+    copy2(h_at_, at_, 2 * sizeof(long long) / sizeof(float), nullptr, nullptr, 0, st_);
+    void*& graph = passes_[{0, room_key(1)}];
+    if (!graph) graph = record(work);
+    if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "draft graph");
 }
 
 // The model's own guesses at what follows `token`, a block at once (block_mask()): the token at pos() and masks

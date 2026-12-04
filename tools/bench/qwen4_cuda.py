@@ -57,7 +57,8 @@ def run(a, mtp, candidate, prompt):
     attention = candidate and a.compare != "graphs"
     mix = {"both": "1", "bf16": "bf16"}.get(a.compare, "0") if candidate else "0"
     decode = a.compare == "decode"
-    if decode:
+    paired = a.compare == "paired"
+    if decode or paired:
         attention, mix = True, "bf16"
     tag = f"mtp{mtp}-{a.compare}{candidate}"
     cmd = [
@@ -92,6 +93,7 @@ def run(a, mtp, candidate, prompt):
         STRATA_POLY_QWEN4_CUDA_GRAPHS=str(int(candidate or a.compare != "graphs")),
         STRATA_POLY_QWEN4_CUDA_ATTN=str(int(attention)),
         STRATA_POLY_QWEN4_CUDA_MIX=mix,
+        STRATA_POLY_QWEN4_CUDA_MTP=str(int(paired and candidate)),
         STRATA_POLY_QWEN4_CUDA_PASS=str(int(decode and candidate)),
         STRATA_POLY_QWEN4_CUDA_QFUSE=str(int(decode and candidate)),
     )
@@ -151,7 +153,7 @@ def run(a, mtp, candidate, prompt):
                 generate(p, ["42", "43"], 4)
                 small = resize(p, a.reserve)
                 # Exercise per-layer replay on both sides of a live resize too.
-                length = 48 if decode and boundary else 16
+                length = 48 if (decode or paired) and boundary else 16
                 hybrid = generate(p, parked, length)
                 generate(p, ["45", "46"], 4)
                 restored = resize(p, "")
@@ -163,7 +165,7 @@ def run(a, mtp, candidate, prompt):
                         again["ids"] == boundary["ids"][:length],
                         flush=True,
                     )
-                if decode and boundary and again["ids"] != boundary["ids"][:length]:
+                if (decode or paired) and boundary and again["ids"] != boundary["ids"][:length]:
                     raise RuntimeError("restored output differs")
                 if not (
                     len(hybrid["ids"]) == len(again["ids"]) == length
@@ -190,9 +192,13 @@ if __name__ == "__main__":
     ap.add_argument("--prompt-batch", type=int)
     ap.add_argument(
         "--compare",
-        choices=("graphs", "attention", "both", "bf16", "decode"),
+        choices=("graphs", "attention", "both", "bf16", "decode", "paired"),
         default="graphs",
-        help="compare graphs against direct execution, or attention, both, or BF16 against graphs. decode compares single-token replay and fusion against attention + BF16",
+        help=(
+            "compare graphs against direct execution, or attention, both, or BF16 against graphs. "
+            "decode and paired keep attention and mixer settings fixed and compare "
+            "single-token and MTP replay respectively"
+        ),
     )
     ap.add_argument(
         "--resident",
@@ -233,7 +239,7 @@ if __name__ == "__main__":
         ap.error("decode requires drafting off")
     a.out.mkdir()
     failed = False
-    modes = (0,) if a.compare == "decode" else (1,) if a.mtp_only else (0, 1)
+    modes = (0,) if a.compare == "decode" else (1,) if a.mtp_only or a.compare == "paired" else (0, 1)
     for mtp in modes:
         (base, before), (replay, after) = [run(a, mtp, g, prompt) for g in (0, 1)]
         if before:
@@ -248,7 +254,7 @@ if __name__ == "__main__":
         if a.samples > 1:
             print("repeatable within each mode", stable, flush=True)
         resident = all(r["gpu"] == r["total"] for r in base + replay)
-        failed |= (fixed or (a.compare == "decode" and resident)) and (not all(matches) or not all(stable))
+        failed |= (fixed or (a.compare in ("decode", "paired") and resident)) and (not all(matches) or not all(stable))
     if failed:
         raise SystemExit(
             "outputs differ; inspect repeatability, placement and boundary results"

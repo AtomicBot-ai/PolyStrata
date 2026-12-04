@@ -21,3 +21,9 @@ Q4_K_M-Compact,strata-poly,attention+mix,1,2048,103.68,168.97,131.61,170.73,179,
 IQ2_XS,strata-poly,pass+fusion,0,2048,102.96,160.65,154.65,160.8,0,0,1
 IQ3_S,strata-poly,pass+fusion,0,2048,77.46,157.52,152.76,157.55,0,0,1
 Q4_K_M-Compact,strata-poly,pass+fusion,0,2048,85.47,143.06,135.7,143.58,0,0,1
+IQ2_XS,strata,native+mtp,1,2048,195.45,221.44,219.47,223.71,180,201,1
+IQ2_XS,strata-poly,paired,1,2048,103.17,189.59,188.75,191.25,166,204,1
+IQ3_S,strata,native+mtp,1,2048,185.65,229.28,227.3,229.4,186,195,1
+IQ3_S,strata-poly,paired,1,2048,77.87,219.34,209.42,219.71,176,201,1
+Q4_K_M-Compact,strata,native+mtp,1,2048,204.42,203.89,186.11,204.01,180,201,2
+Q4_K_M-Compact,strata-poly,paired,1,2048,107.09,188.53,155.91,198.35,178,200,3

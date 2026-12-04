@@ -556,7 +556,7 @@ struct Session {
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
-    Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    Guesses usual_guesses, hybrid_guesses;
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
@@ -763,10 +763,15 @@ struct Session {
             return false;
         };
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
+        // draft block that guesses a token at a time unless the family opts in: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).
+        // CPU misses can make drafting temporarily unprofitable. Keep the
+        // GPU timing history when a Qwen4 conversation returns to full VRAM.
+        const bool hybrid = engine.draft_card_picks() && engine.cached_experts() < engine.total_experts();
+        Guesses& guesses = hybrid ? hybrid_guesses : usual_guesses;
         const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+            Sampler::greedy(s) && !follow && !reads_logits &&
+            (!engine.drafts() || engine.guesses_at_once() || engine.draft_card_picks());
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];

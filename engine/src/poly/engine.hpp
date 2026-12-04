@@ -399,6 +399,8 @@ public:
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
+    /// Single-proposal families that can keep greedy verification on the GPU.
+    virtual bool draft_card_picks() const { return false; }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
@@ -602,6 +604,8 @@ protected:
     /// A token's experts outside VRAM may go to the host's threads through the doorbell (h_bell_): the architecture
     /// routes on the card (route_card()) and sums a token's experts in moe_card() when moe_sum_later() is false.
     virtual bool bells() const { return false; }
+    // A two-row verification may use the same CPU miss queue as a single token.
+    virtual bool paired_bells() const { return false; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -841,7 +845,8 @@ protected:
     void defer_finish(DeferState& pending);
     bool card_moe(int n);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
-                  bool defer_cur = false);
+                  bool defer_cur = false, const void* const* resident = nullptr);
+    void replay_resident_draft(const std::function<void()>& work);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;

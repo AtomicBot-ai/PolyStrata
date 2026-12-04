@@ -30,7 +30,7 @@ class Qwen4 final : public Qwen35 {
 #else
     void moe_shared(const Layer& l, int il, int n) override { shared_with_router(l, il, n, whole_rec_); }
 #endif
-    void sparse_attention(int, int, int);
+    void sparse_attention(int, int, int, bool store_only = false);
     struct Index {
         Dev q, k, qn, kn;
         float* rows = nullptr;
@@ -57,7 +57,9 @@ class Qwen4 final : public Qwen35 {
     void load_drafter() override;
     void draft_rows(const int32_t*, int, int) override;
     void draft_step(int32_t, int) override;
-    void project_draft(const int32_t*, int, int);
+    void project_draft(int first, int n, bool store_only);
+    void** draft_slots_ = nullptr;
+    std::vector<uint8_t*> last_draft_slots_;
     float* joined_ = nullptr;
     Dev key_, value_, kn_, qn_, cn_, conv_;
     const uint8_t* table_ = nullptr;
@@ -69,6 +71,9 @@ class Qwen4 final : public Qwen35 {
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
+    bool draft_card_picks() const override { return pass_replay_ && draft_; }
+    bool paired_bells() const override { return pass_replay_ && draft_ && opt_.defer_rank < 0; }
+    float* staged_ids_ = nullptr;
     bool pass_replay_ = false, fuse_quant_ = false;
     unsigned* mix_counts_ = nullptr;
     float* prepare_ple(int n, float* ids);

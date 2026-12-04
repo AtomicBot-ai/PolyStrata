@@ -93,6 +93,25 @@ Set `STRATA_POLY_BELL=0` to disable this option. At the sparse cutoff (position
 the stream mixer write the quantized input for the following products directly.
 PASS and QFUSE default off and are ignored with embedded drafting.
 
+For the experimental CUDA MTP path (`paired`), keep GRAPHS, ATTN and MIX as
+above. Set the following before starting with `--qwen4-mtp --window 2 --lookup 0`.
+The second switch selects Strata's Blackwell layout for compatible Q8 products.
+
+```powershell
+$env:STRATA_POLY_QWEN4_CUDA_MTP = "1"
+$env:STRATA_Q80_ROWS1 = "1"
+```
+
+The first switch defaults off. It enables replay of a verification pair with a
+checkpoint after its first token, including the embedding history needed on
+rejection. Greedy verification can return the selected IDs from the GPU.
+Sampling, penalties and requests for logits keep the host path. Prompt and
+accepted rows only update the draft attention caches. The draft graph reads
+a separate slot table while all experts fit. A partial cache uses the usual
+draft router and can send verification misses to the CPU. Poly tracks draft
+timings separately for full and partial placement so a slow hybrid request
+does not suppress proposals once the cache grows back.
+
 The CSV uses the first 43-token example in `tools/bench/qwen4_metal.py`, greedy
 sampling and three 128-token replies after warmup. Each request read all 43 tokens.
 TTFT measures native request to first streamed token. Decode counts the remaining
@@ -106,11 +125,25 @@ This does not measure general answer quality.
 
 Both engines used 2048 context positions, the same AtomicChat AD files and
 PLE held in RAM. Strata used its native packs, resident experts and a two-token
-window without a draft model. Poly used FP16 KV, prompt batches of 64, a 512 MiB
+window. Its `native` rows have no draft model. For `native+mtp` we used
+`--mtp DIR --mtp-hnorm stream --spec 2 --suffix-draft 0 --lookup-max-t 1`.
+Each directory came from block 40 of that same GGUF. The expert blocks kept
+their original quantization. Strata takes separate embedding and hidden
+projections, Q8 projections and BF16 mixer and router weights. The GGUF
+norms already include their offset. We used the full vocabulary in both
+engines. Differences in arithmetic and acceptance can change the continuation.
+
+Poly used FP16 KV, prompt batches of 64, a 512 MiB
 VRAM reserve and automatic expert placement. All IQ2 and IQ3 expert calls ran on
 the GPU. Compact needed CPU experts too. We requested `--lock-experts` for the
 optimized Compact runs. The OS can limit locking. The baseline allowed mapped
 CPU experts. Compact replies varied even within a single configuration.
+
+With paired verification, all three IQ2 and all three IQ3 replies matched
+the previous Poly MTP runs. Compact had three distinct replies in each set.
+Median time from request to token 128, computed per request, was 772, 656
+and 781 ms for paired Poly in IQ2, IQ3 and Compact order. Strata with MTP
+took 767, 740 and 830 ms. Strata decoded faster on all three.
 
 To compare the original replay with both changes, save the first example's IDs
 as space-separated numbers. Use a new output directory each time.
@@ -128,6 +161,17 @@ Choose the reserve for the card. It must force some expert calls onto the CPU.
 For the single-token check use `--compare decode` instead of `--compare attention --mtp-only`.
 This holds the mixer format and attention replay constant. With a boundary file
 and a reserve, it also checks 48 generated tokens after restoring the cache.
+
+Use `--compare paired` for MTP with the same boundary and reserve arguments.
+The script holds the mixer and attention settings constant. It checks short
+outputs with all experts resident and compares the long continuation before
+and after resizing. Different adaptive windows can change the output.
+
+In the paired IQ3 check, the reserve reduced the cache from 10496 to 6949
+slots. The CPU handled 1101 of 16032 expert calls during the hybrid request.
+Restoring the reserve to 512 MiB restored all slots. The next request reused
+2035 prompt tokens and all 48 output IDs matched the original continuation
+across position 2052. This checks restoration. The hybrid reply itself differed.
 
 In the IQ3 single-token check, both paths produced the same short reply and
 the same 48 IDs across the sparse cutoff. Raising the reserve to 10000 MiB
