@@ -1,4 +1,5 @@
 """Contract checks without a toolkit, GPU, release credentials or model."""
+
 import json
 import os
 import shutil
@@ -36,13 +37,31 @@ class AtomicReleaseTests(unittest.TestCase):
                 header[18] = 62
             path.write_bytes(header)
             path.chmod(0o755)
-            files.append({"path": name, "bytes": len(header), "sha256": release.engine.sha256(path)})
-        release.write_json(self.src / "engine-component.json", {
-            "schema_version": 2, "id": "strata-engine", "name": "strata-engine",
-            "version": self.version, "platform": platform, "backend": "cuda", "variant": variant,
-            "archs": ["sm_86"], "min_driver": {}, "build_id": self.revision,
-            "entrypoint": files[0]["path"], "files": files, "signature": None,
-        })
+            files.append(
+                {
+                    "path": name,
+                    "bytes": len(header),
+                    "sha256": release.engine.sha256(path),
+                }
+            )
+        release.write_json(
+            self.src / "engine-component.json",
+            {
+                "schema_version": 2,
+                "id": "strata-engine",
+                "name": "strata-engine",
+                "version": self.version,
+                "platform": platform,
+                "backend": "cuda",
+                "variant": variant,
+                "archs": ["sm_86"],
+                "min_driver": {},
+                "build_id": self.revision,
+                "entrypoint": files[0]["path"],
+                "files": files,
+                "signature": None,
+            },
+        )
 
     def test_roundtrip_rehash_and_detect_tampering(self):
         target = ("windows" if os.name == "nt" else "linux") + "-x86_64-cuda13"
@@ -59,7 +78,9 @@ class AtomicReleaseTests(unittest.TestCase):
         self.assertEqual(row["sha256"], release.engine.sha256(archive))
         self.assertEqual(row["executable_paths"], release.programs(target))
         shutil.unpack_archive(archive, self.root / "moved")
-        self.assertEqual((self.root / "moved" / path.name).read_bytes(), path.read_bytes())
+        self.assertEqual(
+            (self.root / "moved" / path.name).read_bytes(), path.read_bytes()
+        )
 
     def test_refuse_wrong_matrix_and_extra_files(self):
         self.component("linux-x86_64-cuda12")

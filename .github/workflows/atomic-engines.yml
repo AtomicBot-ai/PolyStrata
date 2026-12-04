@@ -88,12 +88,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: Jimver/cuda-toolkit@6008063726ffe3309d1b22e413d9e88fed91a2f2 # v0.2.29
-        with:
-          cuda: ${{ matrix.cuda }}
-          use-github-cache: 'false'
-          method: network
-          sub-packages: '["nvcc","cudart","cublas","cublas_dev","nvrtc","nvrtc_dev","cccl"]'
+      - name: Install verified NVIDIA toolkit components
+        run: ./.github/scripts/install-atomic-cuda.ps1 -Version '${{ matrix.cuda }}'
       - name: Build with the native VS 2022 toolchain
         shell: cmd
         run: |
