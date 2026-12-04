@@ -22,6 +22,14 @@ concurrency:
   group: atomic-engines-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# CMake initializes these launchers in each fresh engine and vision build tree.
+env:
+  CMAKE_C_COMPILER_LAUNCHER: sccache
+  CMAKE_CXX_COMPILER_LAUNCHER: sccache
+  CMAKE_CUDA_COMPILER_LAUNCHER: sccache
+  CMAKE_OBJCXX_COMPILER_LAUNCHER: sccache
+  SCCACHE_GHA_ENABLED: 'on'
+
 jobs:
   source:
     runs-on: ubuntu-24.04
@@ -55,10 +63,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - &compiler-cache
+        name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
       - name: Build native engines and bundled Metal sources
         shell: bash
         run: |
           test "$(uname -m)" = arm64
+          xcode=$(xcodebuild -version | awk '/Build version/{print $3}')
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          export SCCACHE_GHA_VERSION="atomic-$RUNNER_OS-$RUNNER_ARCH-xcode-$xcode-sdk-$sdk-metal"
           curl -fsSL --retry 3 https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip -o "$RUNNER_TEMP/metal.zip"
           echo "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4  $RUNNER_TEMP/metal.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/metal.zip" -d "$RUNNER_TEMP/mcpp"
@@ -92,10 +108,12 @@ jobs:
           persist-credentials: false
       - name: Install verified NVIDIA toolkit components
         run: ./.github/scripts/install-atomic-cuda.ps1 -Version '${{ matrix.cuda }}'
+      - *compiler-cache
       - name: Build with the native VS 2022 toolchain
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "SCCACHE_GHA_VERSION=atomic-%RUNNER_OS%-%RUNNER_ARCH%-msvc-%VCToolsVersion%-sdk-%WindowsSDKVersion:\=%-cuda-${{ matrix.cuda }}"
           python tools\packaging\build_cuda_windows.py %VARIANT% || exit /b 1
           python tools\packaging\atomic_release.py pack "out-engine-win-%VARIANT%\%VERSION%-windows-x86_64-cuda-%VARIANT%" windows-x86_64-%VARIANT% dist %GITHUB_SHA%
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -129,8 +147,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - *compiler-cache
       - name: Build and verify the release archive
         run: |
+          gcc_version=$(g++ -dumpfullversion)
+          export SCCACHE_GHA_VERSION="atomic-$RUNNER_OS-$RUNNER_ARCH-ubuntu22.04-gcc-$gcc_version-cuda-${{ matrix.cuda }}"
           sh tools/packaging/build_cuda_linux.sh
           python3 tools/packaging/atomic_release.py pack "out-engine-$VARIANT/$VERSION-linux-x86_64-cuda-$VARIANT" "linux-x86_64-$VARIANT" dist "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
