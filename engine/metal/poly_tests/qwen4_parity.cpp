@@ -216,6 +216,17 @@ int hc(g::Stream s, bool five = false) {
            compare(inject.read(8), a, "injection") + compare(out.read(4096), o, "HC") +
            (five ? 0 : compare(dense.read(16384), y, "Q8"));
 }
+int route_iq(g::Stream s) {
+    auto x = values(512, 8.f);
+    std::fill(x.begin(), x.begin() + 256, 0.f);
+    x[267] = x[300] = 12.f;
+    Buffer logits(x), ids(64), ref_ids(64), w(64), ref(64);
+    route_rows(logits.as(), 256, 8, 2, 0, 1, nullptr, nullptr, true, 0, ref_ids.as<int>(), ref.as(), s);
+    q4_dispatch(s, 2, Q4Args{{logits.ptr, ids.ptr, w.ptr}, Q4Op::Inject, 2}, "q4_route", 32);
+    ck(g::stream_synchronize(s));
+    return (ids.read<int>(16) != ref_ids.read<int>(16)) + compare(w.read(16), ref.read(16), "router weights");
+}
+
 int dense_k(g::Stream s) {
     Matrix w(67, 2048, GGML_TYPE_Q6_K);
     auto x = values(4096);
@@ -226,7 +237,7 @@ int dense_k(g::Stream s) {
     std::vector<float> ref(134);
     for (int i = 0; i < 134; ++i) ref[i] = w.dot(i % 67, x.data() + (i / 67) * 2048);
     int bad = compare(out.read(134), ref, "Q6 pair");
-    q4_run(s, 17, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 1, 67, 2048});
+    q4_run(s, 9, {{weights.ptr, input.ptr, out.ptr}, Q4Op::DenseK, 1, 67, 2048});
     ck(g::stream_synchronize(s));
     ref.resize(67);
     return bad + compare(out.read(67), ref, "Q6 single");
@@ -241,6 +252,8 @@ int main(int argc, char** argv) {
         bad += shared(s, false) + shared(s, true);
     if (which == "all" || which == "gdn")
         bad += recurrent(s);
+    if (which == "all" || which == "route")
+        bad += route_iq(s);
     if (which == "all" || which == "iq2")
         bad += experts(s, 2) + experts(s, 3);
     if (which == "all" || which == "experts")
@@ -251,8 +264,8 @@ int main(int argc, char** argv) {
         bad += hc(s);
     if (which == "all" || which == "iq") bad += hc(s, true);
     if (which == "all" || which == "iq" || which == "q6") bad += dense_k(s);
-    if (which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" && which != "gdn" &&
-        which != "experts" && which != "attention" && which != "hc")
+    if (which != "route" && which != "iq2" && which != "q6" && which != "iq" && which != "all" && which != "shared" &&
+        which != "gdn" && which != "experts" && which != "attention" && which != "hc")
         throw std::runtime_error("unknown Qwen4 case");
     ck(g::stream_destroy(s));
     return bad != 0;

@@ -532,7 +532,7 @@ template <bool Five> kernel void q4_hc_down_impl(constant Q4Args& a [[buffer(0)]
     float dot;
     if (Five) {
         // A row spans 32 blocks of four 64-value slices.
-        dot = i < 128 ? q4_k64<true>(weights + ((row % 256) * 32 + i / 4) * 176, i % 4, x + 16 * i) : 0.f;
+        dot = q4_k64<true>(weights + ((row % 256) * 32 + i / 4) * 176, i % 4, x + 16 * i);
     } else {
         device const ushort* w = (device const ushort*)weights + (row % 256) * 256 * 17;
         dot = q4_q8_dot(w + 17 * i, x + 8 * i);
@@ -543,7 +543,7 @@ template <bool Five> kernel void q4_hc_down_impl(constant Q4Args& a [[buffer(0)]
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!i) {
         float v = 0;
-        for (uint k = 0; k < 8; ++k)
+        for (uint k = 0; k < (Five ? 4 : 8); ++k)
             v += part[k];
         if (row < 256) {
             v *= .25f;
@@ -635,7 +635,36 @@ template <bool Pair> kernel void q4_dense_k(constant Q4Args& a [[buffer(0)]],
         if (Pair) a.z[a.pos + row] = sum.y;
     }
 }
-template [[host_name("q4_dense_q6")]] kernel decltype(q4_dense_k<false>) q4_dense_k<false>;
+// Read neighbouring bytes together. Sixteen lanes cover a Q6_K block,
+// each applying both low nibbles and all four pairs of high bits.
+kernel void q4_dense_q6(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                        uint b [[threadgroup_position_in_grid]]) {
+    uint row = b * 8 + i / 16, lane = i % 16;
+    if (row >= uint(a.pos))
+        return;
+    uint blocks = a.stride / 256, side = lane / 8, col = lane % 8;
+    device const uchar* w = (device const uchar*)a.x + ulong(row) * blocks * 210;
+    device const float4* x = (device const float4*)a.y + side * 32 + col;
+    float sum = 0;
+    for (uint j = 0; j < blocks; ++j, w += 210, x += 64) {
+        device const packed_ushort2* low = (device const packed_ushort2*)(w + side * 64);
+        device const packed_ushort2* high = (device const packed_ushort2*)(w + 128 + side * 32);
+        uint l = as_type<uint>(ushort2(low[col])), r = as_type<uint>(ushort2(low[col + 8]));
+        uint h = as_type<uint>(ushort2(high[col]));
+        uint bits[4] = {l, r, l >> 4, r >> 4};
+        device const char* sc = (device const char*)(w + 192 + side * 8 + col / 4);
+        float v = 0;
+        for (uint plane = 0; plane < 4; ++plane) {
+            uint code = (bits[plane] & 0x0f0f0f0fu) | (((h >> (2 * plane)) & 0x03030303u) << 4);
+            v += float(sc[2 * plane]) * dot(float4(as_type<uchar4>(code)) - 32.f, x[8 * plane]);
+        }
+        sum += float(*(device const half*)(w + 208)) * v;
+    }
+    for (uint d = 8; d; d >>= 1)
+        sum += simd_shuffle_xor(sum, d);
+    if (!lane)
+        a.z[row] = sum;
+}
 template [[host_name("q4_dense_q6_pair")]] kernel decltype(q4_dense_k<true>) q4_dense_k<true>;
 
 template <bool Five>
@@ -832,6 +861,53 @@ kernel void q4_shared_impl(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thre
 
 template [[host_name("q4_shared")]] kernel decltype(q4_shared_impl<false>) q4_shared_impl<false>;
 template [[host_name("q4_shared_q6")]] kernel decltype(q4_shared_impl<true>) q4_shared_impl<true>;
+
+// One SIMD group per token, keeping Poly's softmax, lower-ID tie break
+// and selected-weight normalization. Only the 256-expert, top-eight case.
+kernel void q4_route(constant Q4Args& a [[buffer(0)]], uint t [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    float p[8], mx = -INFINITY;
+    for (uint k = 0; k < 8; ++k) {
+        p[k] = a.x[t * 256 + 32 * k + lane];
+        mx = max(mx, p[k]);
+    }
+    mx = simd_max(mx);
+    float sum = 0;
+    for (uint k = 0; k < 8; ++k) {
+        p[k] = exp(p[k] - mx);
+        sum += p[k];
+    }
+    for (uint d = 16; d; d >>= 1)
+        sum += simd_shuffle_xor(sum, d);
+    float inv = 1.f / sum;
+    for (uint k = 0; k < 8; ++k)
+        p[k] *= inv;
+    float total = 0, mine = 0;
+    for (uint rank = 0; rank < 8; ++rank) {
+        float best = p[0];
+        uint id = lane;
+        for (uint k = 1; k < 8; ++k)
+            if (p[k] > best) {
+                best = p[k];
+                id = 32 * k + lane;
+            }
+        float top = simd_max(best);
+        uint winner = simd_min(best == top ? id : 256u);
+        // Nonfinite scores can leave no matching lane. Never index slot 256.
+        if (winner == 256u)
+            winner = rank;
+        for (uint k = 0; k < 8; ++k)
+            if (32 * k + lane == winner)
+                p[k] = -INFINITY;
+        total += top;
+        if (lane == rank) {
+            ((device int*)a.y)[t * 8 + rank] = winner;
+            mine = top;
+        }
+    }
+    if (lane < 8)
+        a.z[t * 8 + lane] = mine / max(total, 6.103515625e-5f);
+}
 
 // Fold moe_combine_sh and the residual write into a single pass.
 kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_position_in_grid]]) {

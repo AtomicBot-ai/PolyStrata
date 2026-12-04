@@ -517,22 +517,35 @@ struct QwenIQ {
     uint offset;
     float limit;
 };
-inline void iq_unpack(device const block_iq2_xs* b, short k, thread float4x4& w) {
-    dequantize_iq2_xs(b, k, w);
+// Apply the grid signs in four-byte groups and scale once per 16 values.
+inline float iq_grid(uint2 grid, uint signs, thread const float* x) {
+    const uint4 mask = uint4(1, 2, 4, 8);
+    float4 lo = float4(as_type<uchar4>(grid.x)), hi = float4(as_type<uchar4>(grid.y));
+    lo = select(lo, -lo, (mask & signs) != 0);
+    hi = select(hi, -hi, (mask & (signs >> 4)) != 0);
+    return dot(lo, float4(x[0], x[1], x[2], x[3])) + dot(hi, float4(x[4], x[5], x[6], x[7]));
 }
-inline void iq_unpack(device const block_iq3_xxs* b, short k, thread float4x4& w) {
-    dequantize_iq3_xxs(b, k, w);
+inline float iq_piece(device const block_iq2_xs* b, short k, thread const float* x) {
+    uint u = b->qs[2 * k], v = b->qs[2 * k + 1];
+    float scale = float(b->d) * (0.5f + ((b->scales[k / 2] >> (4 * (k % 2))) & 15)) * .25f;
+    return scale * (iq_grid(as_type<uint2>(iq2xs_grid[u & 511]), ksigns_iq2xs[u >> 9], x) +
+                    iq_grid(as_type<uint2>(iq2xs_grid[v & 511]), ksigns_iq2xs[v >> 9], x + 8));
 }
-template <class B> inline float iq_piece(device const B* b, short k, thread const float* x) {
-    float4x4 w;
-    iq_unpack(b, k, w);
-    float sum = 0;
-    for (uint j = 0; j < 4; ++j)
-        sum += dot(w[j], float4(x[4 * j], x[4 * j + 1], x[4 * j + 2], x[4 * j + 3]));
-    return sum;
+inline float iq_piece(device const block_iq3_xxs* b, short k, thread const float* x) {
+    device const ushort* aux = (device const ushort*)(b->qs + 64) + 2 * (k / 2);
+    uint bits = uint(aux[0]) | (uint(aux[1]) << 16);
+    float scale = float(b->d) * (0.5f + (bits >> 28)) * .5f;
+    uint signs = bits >> (14 * (k % 2));
+    device const uchar* q = b->qs + 4 * k;
+    return scale * (iq_grid(uint2(iq3xxs_grid[q[0]], iq3xxs_grid[q[1]]), ksigns_iq2xs[signs & 127], x) +
+                    iq_grid(uint2(iq3xxs_grid[q[2]], iq3xxs_grid[q[3]]), ksigns_iq2xs[(signs >> 7) & 127], x + 8));
 }
 inline float iq_piece(device const block_iq2_s* b, short k, thread const float* x) {
-    return dot_iq2_s::run(b, k, x, 0);
+    uint h = b->qh[k / 2] >> (4 * (k % 2));
+    uint u = b->qs[2 * k] | ((h & 3) << 8), v = b->qs[2 * k + 1] | ((h & 12) << 6);
+    float scale = float(b->d) * (0.5f + ((b->scales[k / 2] >> (4 * (k % 2))) & 15)) * .25f;
+    return scale * (iq_grid(as_type<uint2>(iq2s_grid[u]), b->qs[32 + 2 * k], x) +
+                    iq_grid(as_type<uint2>(iq2s_grid[v]), b->qs[33 + 2 * k], x + 8));
 }
 template <class B>
 kernel void iq_gate(constant QwenIQ& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],

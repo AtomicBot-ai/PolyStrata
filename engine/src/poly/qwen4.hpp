@@ -21,6 +21,8 @@ class Qwen4 final : public Qwen35 {
     void load_layer(int) override;
     void alloc_caches() override;
 #if defined(STRATA_GPU_METAL)
+    bool route_card(int, int, int32_t*, float*) override;
+    bool metal_submit_after_layer(int) const override;
     bool resident_step(const Layer&, int) const;
     bool metal_sum_in_tail(const Layer& l, int n) const override { return resident_step(l, n); }
     void moe_shared(const Layer&, int, int) override;

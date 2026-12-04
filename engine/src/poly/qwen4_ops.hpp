@@ -96,7 +96,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         name = "q4_hc_norm";
         break;
     case Q4Op::HcDown:
-        if (a.stride) return q4_dispatch(stream, groups, a, "q4_hc_down_5", 256);
+        if (a.stride)
+            return q4_dispatch(stream, groups, a, "q4_hc_down_5", 128);
         groups /= a.n;
         name = a.n == 2 ? "q4_down_pair" : "q4_hc_down";
         break;

@@ -247,6 +247,26 @@ bool Qwen4::resident_step(const Layer& l, int n) const {
            l.sh_down.type == l.sh_gate.type && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
 }
 
+bool Qwen4::metal_submit_after_layer(int il) const {
+    // Give Metal the first layer immediately. As the GPU falls behind the
+    // encoder, larger batches amortize submission. Keep the last layers
+    // together with the output head. No host wait or change to slot ownership.
+    return (il == 0 || il == 3 || il == 11 || il == 23) && metal_piecewise_ && !draft_ && opt_.metal_optimize &&
+           iq2_experts(layers_[il]);
+}
+
+bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
+    if (!metal_piecewise_ || block_pass_ || n_expert_ != 256 || n_used_ != 8 || !iq2_experts(layers_[il]) ||
+        !resident_step(layers_[il], n))
+        return Qwen35::route_card(il, n, ids, w);
+    using A = gpu::metal::Access;
+    const A modes[6] = {A::R, A::W, A::W};
+    const size_t sizes[6] = {size_t(n) * 256 * sizeof(float), size_t(n) * 8 * sizeof(int32_t),
+                             size_t(n) * 8 * sizeof(float)};
+    q4_dispatch(st_, n, Q4Args{{rl_, ids, w}, Q4Op::Inject, n}, "q4_route", 32, false, modes, sizes);
+    return true;
+}
+
 void Qwen4::moe_shared(const Layer& l, int il, int n) {
     if (!resident_step(l, n))
         return Qwen35::moe_shared(l, il, n);
@@ -273,7 +293,8 @@ bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* cons
 
 bool Qwen4::metal_decode_product(const Dev& w, const float* x, float* y, int n) {
     if (metal_piecewise_ && w.type == uint32_t(quant::Type::Q6_K) && w.n_in % 256 == 0) {
-        q4_run(st_, (w.n_out + 3) / 4, {{w.p, x, y}, Q4Op::DenseK, n, w.n_out, w.n_in});
+        const int rows = n == 1 ? 8 : 4;
+        q4_run(st_, (w.n_out + rows - 1) / rows, {{w.p, x, y}, Q4Op::DenseK, n, w.n_out, w.n_in});
         return true;
     }
     if (w.type != q8 || w.n_in % 32)

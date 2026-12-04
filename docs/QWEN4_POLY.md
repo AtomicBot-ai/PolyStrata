@@ -278,6 +278,46 @@ slots in 217 ms. Hybrid decode ran at 15.2 tokens/s in that request. Releasing t
 reserve restored full placement in about 3.85 seconds. Both requests reused 257
 tokens and reproduced the original 16-token continuation.
 
+### Single-token IQ2_XS decode on Metal
+
+Use the same two environment switches above, with the IQ2_XS GGUF and
+
+```sh
+"$POLY" --model "$GGUF" --serve --no-draft --window 1 --lookup 0 --ple-io mmap --kv fp16 --max-context 9216
+```
+
+The single-row Q6_K kernel reads adjacent packed bytes together. Sixteen lanes
+share a block. The IQ products apply signs four bytes at a time. The 256-expert
+router selects eight IDs with SIMD reductions, breaking ties by lower ID.
+The Q5_K down projection uses 128 threads per row. No weight conversion or
+additional resident copy is needed.
+
+For a fully resident IQ2 trunk without a draft, Poly submits work after layers
+0, 3, 11 and 23 (zero based). The GPU can start while the CPU encodes later
+layers. Submitting does not wait for completion. Partial trunk placement still
+uses the ordinary hybrid schedule. Strata's Metal window maps the GGUF directly
+and converts hyper-connection matrices to Q8_0 on this model. Poly keeps the
+original Q5_K layer matrices, FP16 KV and movable expert slots.
+
+On M4 Max with 48 GiB, the same 43 input and 128 greedy output tokens, no prompt
+reuse, the previous Poly median was 90.16 tokens/s. During development, submitting
+every four layers reached 104.31. Four early submissions reached 106.46 across
+five runs. Strata reached 104.38 across three runs with its mapped window and zero
+draft proposals. The ranges overlap. These short runs do not establish a lead.
+
+The final five runs gave 105.38 tokens/s (98.99 to 105.89) and median TTFT
+227.6 ms. Strata TTFT was 257.4 ms. In a separate three-run MTP check with a
+64-token prompt batch Poly reached 105.49 tokens/s. All eight Poly continuations
+matched the previous Poly control. Strata first differed at token 47. Numerical
+tests covered the IQ products, Q5_K mixing, Q6_K projections and tied router
+scores. Matching this prompt does not guarantee identical outputs elsewhere.
+
+With a 31000 MiB reserve, Poly shrank from 10240 to 3120 slots in 211 ms. The
+hybrid request ran at 12.2 tokens/s. Releasing the reserve restored full placement
+in 4.06 seconds. Both requests reused 257 prompt tokens and reproduced the same
+16-token continuation. The pressure check used the four-submission development
+build before the final router bounds guard and launch-size cleanup.
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the

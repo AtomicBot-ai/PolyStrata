@@ -795,6 +795,7 @@ protected:
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
     virtual void metal_prepare_token(int32_t) {}
+    virtual bool metal_submit_after_layer(int) const { return false; }
     virtual bool metal_sum_in_tail(const Layer&, int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }
     virtual bool metal_decode_product(const Dev&, const float*, float*, int) { return false; }
