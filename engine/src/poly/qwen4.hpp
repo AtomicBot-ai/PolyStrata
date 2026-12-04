@@ -3,13 +3,14 @@
 
 namespace strata::poly {
 class Qwen4 final : public Qwen35 {
-public:
+  public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t, int64_t, uint8_t*) override;
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override;
     bool sees() const override { return false; }
-private:
+
+  private:
     bool hyper_connections() const override { return true; }
     bool uses_output_norm() const override { return false; }
     int streams() const override { return 4; }
@@ -20,26 +21,34 @@ private:
     void load_layer(int) override;
     void alloc_caches() override;
     void sparse_attention(int, int, int);
-    struct Index { Dev q,k,qn,kn; float* rows=nullptr; };
+    struct Index {
+        Dev q, k, qn, kn;
+        float* rows = nullptr;
+    };
     std::vector<Index> index_;
     float* selection_;
+    void shift_rows(ptrdiff_t) override;
     void assign_scratch() override;
     void layer_head(Layer&, int, int) override;
     void layer_tail(Layer&, int, int) override;
     void output_rows(int, int, float*) override;
     size_t recurrent_floats() const override;
     void save_layer(int, int64_t, uint8_t*) override;
-    struct Mix { Dev norm, down, up, inject; };
-    struct Pair { Mix attention, ffn; };
+    struct Mix {
+        Dev norm, down, up, inject;
+    };
+    struct Pair {
+        Mix attention, ffn;
+    };
     std::vector<Pair> mixes_;
     Mix head_, draft_head_;
     int draft_width() const override { return 8192; }
     float* draft_output() override { return xn_; }
     void load_drafter() override;
-    void draft_rows(const int32_t*,int,int) override;
-    void draft_step(int32_t,int) override;
-    void project_draft(const int32_t*,int,int);
-    float* joined_=nullptr;
+    void draft_rows(const int32_t*, int, int) override;
+    void draft_step(int32_t, int) override;
+    void project_draft(const int32_t*, int, int);
+    float* joined_ = nullptr;
     Dev key_, value_, kn_, qn_, cn_, conv_;
     const uint8_t* table_ = nullptr;
     std::vector<std::pair<void*, uint64_t>> locked_;
@@ -51,4 +60,4 @@ private:
     void mix(const Mix&, float*, int, float*);
     void ple(int);
 };
-}
+} // namespace strata::poly

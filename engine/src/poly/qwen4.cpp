@@ -13,72 +13,87 @@ namespace strata::poly {
 namespace {
 constexpr int E = 2048, H = 4 * E;
 constexpr size_t history = 9 * H + 2; // convolution and two previous token IDs
-}
+} // namespace
 
 Qwen4::~Qwen4() {
-    for (auto [p, bytes] : locked_) platform::unlock_resident(p, bytes);
+    for (auto [p, bytes] : locked_)
+        platform::unlock_resident(p, bytes);
 }
 
 void Qwen4::load_geometry() {
     if (opt_.batch || !opt_.layer_split.empty() || !opt_.draft_model.empty())
         throw std::runtime_error("Qwen4 supports one sequence, one GPU and the embedded draft only");
-    if (opt_.qwen4_mtp && (!opt_.draft || opt_.window==1))
+    if (opt_.qwen4_mtp && (!opt_.draft || opt_.window == 1))
         throw std::runtime_error("--qwen4-mtp needs drafting and a two-token window");
-    opt_.draft=opt_.qwen4_mtp;
-    opt_.window=opt_.draft ? 2 : 1;
-    opt_.draft_vocab=0;
-    opt_.graphs=false;
+    opt_.draft = opt_.qwen4_mtp;
+    opt_.window = opt_.draft ? 2 : 1;
+    opt_.draft_vocab = 0;
+    opt_.graphs = false;
     Qwen35::load_geometry();
-    if (opt_.draft && !draft_) throw std::runtime_error("missing embedded Qwen4 draft block");
-    if (n_layer_ != 40 || n_embd_ != E || n_vocab_ != 248320 || n_expert_ != 256 || n_used_ != 8 ||
-        n_ff_exp_ != 512 || n_ff_shexp_ != 512 || head_dim_ != 256 || n_head_ != 16 || n_kv_ != 2 ||
-        n_rot_ != 64 || s_dim_ != 128 || k_heads_ != 16 || v_heads_ != 32 || rms_eps_ != 1.e-6f ||
-        shape_i("hyper_connection.count") != 4 || shape_i("hyper_connection.low_rank") != 256 ||
-        shape_i("ple.conv_kernel") != 4 || shape_i("ple.ngram_size") != 3 ||
-        shape_i("ple.eos_token_id") != 248044 || shape_i("attention.indexer.top_k") != 2048)
+    if (opt_.draft && !draft_)
+        throw std::runtime_error("missing embedded Qwen4 draft block");
+    if (n_layer_ != 40 || n_embd_ != E || n_vocab_ != 248320 || n_expert_ != 256 || n_used_ != 8 || n_ff_exp_ != 512 ||
+        n_ff_shexp_ != 512 || head_dim_ != 256 || n_head_ != 16 || n_kv_ != 2 || n_rot_ != 64 || s_dim_ != 128 ||
+        k_heads_ != 16 || v_heads_ != 32 || rms_eps_ != 1.e-6f || shape_i("hyper_connection.count") != 4 ||
+        shape_i("hyper_connection.low_rank") != 256 || shape_i("ple.conv_kernel") != 4 ||
+        shape_i("ple.ngram_size") != 3 || shape_i("ple.eos_token_id") != 248044 ||
+        shape_i("attention.indexer.top_k") != 2048)
         throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
-    if (shape_i("attention.indexer.head_count")!=4 || shape_i("attention.indexer.key_length")!=128)
+    if (shape_i("attention.indexer.head_count") != 4 || shape_i("attention.indexer.key_length") != 128)
         throw std::runtime_error("invalid Qwen4 indexer dimensions");
     auto read = [&](const char* key, auto& out) {
         const auto* v = meta_in(*gg_, key);
-        if (!v || v->items.size() != std::size(out)) throw std::runtime_error(std::string("bad ") + key);
-        for (size_t i=0; i<std::size(out); ++i) out[i] = v->items[i].u;
+        if (!v || v->items.size() != std::size(out))
+            throw std::runtime_error(std::string("bad ") + key);
+        for (size_t i = 0; i < std::size(out); ++i)
+            out[i] = v->items[i].u;
     };
     read("ple.layer_multipliers", mult_);
     read("ple.head_vocab_sizes", vocab_);
     read("ple.head_offsets", offset_);
     const auto* t = gg_->find("per_layer_token_embd.weight");
-    if (!t || t->shape.size()!=2 || t->shape[0]!=128) throw std::runtime_error("invalid Qwen4 PLE table");
-    for (int i=0;i<16;++i)
-        if (!vocab_[i] || offset_[i]>=t->shape[1] || vocab_[i]>t->shape[1]-offset_[i])
+    if (!t || t->shape.size() != 2 || t->shape[0] != 128)
+        throw std::runtime_error("invalid Qwen4 PLE table");
+    for (int i = 0; i < 16; ++i)
+        if (!vocab_[i] || offset_[i] >= t->shape[1] || vocab_[i] > t->shape[1] - offset_[i])
             throw std::runtime_error("Qwen4 PLE head outside table");
     const std::string type = t->type_name();
-    if (type=="IQ4_NL") decode_=dequantize_iq4_nl;
-    else if (type=="Q4_0") decode_=dequantize_q4_0;
-    else if (type=="Q4_1") decode_=dequantize_q4_1;
-    else if (type=="Q5_0") decode_=dequantize_q5_0;
-    else if (type=="Q5_1") decode_=dequantize_q5_1;
-    else if (type=="Q8_0") decode_=dequantize_q8_0;
-    else throw std::runtime_error("unsupported Qwen4 PLE type " + type);
-    row_bytes_=gg_->payload(*t)/t->shape[1];
-    table_=gg_->data(*t);
+    if (type == "IQ4_NL")
+        decode_ = dequantize_iq4_nl;
+    else if (type == "Q4_0")
+        decode_ = dequantize_q4_0;
+    else if (type == "Q4_1")
+        decode_ = dequantize_q4_1;
+    else if (type == "Q5_0")
+        decode_ = dequantize_q5_0;
+    else if (type == "Q5_1")
+        decode_ = dequantize_q5_1;
+    else if (type == "Q8_0")
+        decode_ = dequantize_q8_0;
+    else
+        throw std::runtime_error("unsupported Qwen4 PLE type " + type);
+    row_bytes_ = gg_->payload(*t) / t->shape[1];
+    table_ = gg_->data(*t);
     // Decide before Poly budgets its expert cache. In auto mode leave room
     // for all remaining weights and 4 GiB of scratch, KV and system memory.
-    const auto& mode=opt_.ple_io;
-    if (mode!="auto" && mode!="mmap" && mode!="ram")
+    const auto& mode = opt_.ple_io;
+    if (mode != "auto" && mode != "mmap" && mode != "ram")
         throw std::runtime_error("--ple-io takes auto, mmap or ram");
-    const auto available=core::available_host_bytes().value_or(0);
-    if (mode=="ram" || (mode=="auto" && available>gg_->bytes()+(4ull<<30))) {
-        auto result=platform::lock_resident(const_cast<uint8_t*>(table_),gg_->payload(*t));
-        if (result.ok) locked_=std::move(result.locked_ranges);
+    const auto available = core::available_host_bytes().value_or(0);
+    if (mode == "ram" || (mode == "auto" && available > gg_->bytes() + (4ull << 30))) {
+        auto result = platform::lock_resident(const_cast<uint8_t*>(table_), gg_->payload(*t));
+        if (result.ok)
+            locked_ = std::move(result.locked_ranges);
         else {
-            for (auto [p,bytes]:result.locked_ranges) platform::unlock_resident(p,bytes);
-            if (mode=="ram") throw std::runtime_error("cannot hold the full PLE table: "+result.note);
-            std::fprintf(stderr,"strata-poly: PLE lock unavailable: %s\n",result.note.c_str());
+            for (auto [p, bytes] : result.locked_ranges)
+                platform::unlock_resident(p, bytes);
+            if (mode == "ram")
+                throw std::runtime_error("cannot hold the full PLE table: " + result.note);
+            std::fprintf(stderr, "strata-poly: PLE lock unavailable: %s\n", result.note.c_str());
         }
     }
-    std::fprintf(stderr,"strata-poly: Qwen4 PLE %s, %llu MiB, embedded MTP %s\n",
-                 locked_.empty() ? "mmap" : "ram", (unsigned long long)(gg_->payload(*t)>>20),draft_ ? "on" : "off");
+    std::fprintf(stderr, "strata-poly: Qwen4 PLE %s, %llu MiB, embedded MTP %s\n", locked_.empty() ? "mmap" : "ram",
+                 (unsigned long long)(gg_->payload(*t) >> 20), draft_ ? "on" : "off");
 }
 
 void Qwen4::begin_pass() {
@@ -89,229 +104,272 @@ void Qwen4::begin_pass() {
 
 void Qwen4::load_layer(int il) {
     Qwen35::load_layer(il);
-    if (blocks_[il].gdn != (il%4!=3 && il<40)) throw std::runtime_error("unexpected Qwen4 recurrent layer");
-    layers_[il].fixed=false;
-    auto get=[&](std::string name,int in,int out=1,Want type=kF32) {
-        name+=".weight";
-        return upload(gg_->find(name),name,in,out,type);
+    if (blocks_[il].gdn != (il % 4 != 3 && il < 40))
+        throw std::runtime_error("unexpected Qwen4 recurrent layer");
+    layers_[il].fixed = false;
+    auto get = [&](std::string name, int in, int out = 1, Want type = kF32) {
+        name += ".weight";
+        return upload(gg_->find(name), name, in, out, type);
     };
-    auto load=[&](Mix& m, const std::string& prefix, bool inject) {
-        m.norm=get(prefix+"norm",H);
-        m.down=get(prefix+"down",H,256,kAnyMat);
-        m.up=get(prefix+"up",256,H,kAnyMat);
-        if (inject) m.inject=get(prefix+"inject",H,4,kAnyMat);
+    auto load = [&](Mix& m, const std::string& prefix, bool inject) {
+        m.norm = get(prefix + "norm", H);
+        m.down = get(prefix + "down", H, 256, kAnyMat);
+        m.up = get(prefix + "up", 256, H, kAnyMat);
+        if (inject)
+            m.inject = get(prefix + "inject", H, 4, kAnyMat);
     };
-    load(mixes_[il].attention,blk(il,"hc_attn_"),true);
-    load(mixes_[il].ffn,blk(il,"hc_ffn_"),true);
+    load(mixes_[il].attention, blk(il, "hc_attn_"), true);
+    load(mixes_[il].ffn, blk(il, "hc_ffn_"), true);
     if (!blocks_[il].gdn) {
-        auto& idx=index_[il];
-        idx.q=get(blk(il,"indexer.q_proj"),E,512,kAnyMat);
-        idx.k=get(blk(il,"indexer.k_proj"),E,128,kAnyMat);
-        idx.qn=get(blk(il,"indexer.q_norm"),128);
-        idx.kn=get(blk(il,"indexer.k_norm"),128);
+        auto& idx = index_[il];
+        idx.q = get(blk(il, "indexer.q_proj"), E, 512, kAnyMat);
+        idx.k = get(blk(il, "indexer.k_proj"), E, 128, kAnyMat);
+        idx.qn = get(blk(il, "indexer.q_norm"), 128);
+        idx.kn = get(blk(il, "indexer.k_norm"), 128);
     }
-    if (il==n_layer_) load(draft_head_,blk(il,"nextn.hc_head_"),false);
-    if (il==0) load(head_,"output_hc_",false);
-    if (il==1) {
-        key_=get("blk.1.ple_key",E,H,kAnyMat);
-        value_=get("blk.1.ple_value",E,E,kAnyMat);
-        kn_=get("blk.1.ple_norm_key",H);
-        qn_=get("blk.1.ple_norm_query",H);
-        cn_=get("blk.1.ple_norm_conv",H);
-        conv_=get("blk.1.ple_conv1d",4,H);
+    if (il == n_layer_)
+        load(draft_head_, blk(il, "nextn.hc_head_"), false);
+    if (il == 0)
+        load(head_, "output_hc_", false);
+    if (il == 1) {
+        key_ = get("blk.1.ple_key", E, H, kAnyMat);
+        value_ = get("blk.1.ple_value", E, E, kAnyMat);
+        kn_ = get("blk.1.ple_norm_key", H);
+        qn_ = get("blk.1.ple_norm_query", H);
+        cn_ = get("blk.1.ple_norm_conv", H);
+        conv_ = get("blk.1.ple_conv1d", 4, H);
     }
+}
+
+// The FFN injection survives the router wait. When Poly overlaps the CPU
+// experts of one half with the other half's projections, keep both sets.
+void Qwen4::shift_rows(ptrdiff_t by) {
+    Engine::shift_rows(by);
+    inject_ += 4 * by;
 }
 
 void Qwen4::assign_scratch() {
     Qwen35::assign_scratch();
-    const size_t n=buf_rows_;
+    const size_t n = buf_rows_;
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced) score_=fbuf(size_t(chunk_)*16*opt_.max_context);
+    if (opt_.metal_balanced)
+        score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
 #endif
-    selection_=fbuf(n*((opt_.max_context+3)/4));
-    if (draft_) joined_=fbuf(n*2*H);
-    norm_=fbuf(n*H); gate_=fbuf(n*H); low_=fbuf(n*256); inject_=fbuf(n*4);
-    emb_=fbuf(n*E); value_buf_=fbuf(n*E); gated_=fbuf(n*H);
+    selection_ = fbuf(n * ((opt_.max_context + 3) / 4));
+    if (draft_)
+        joined_ = fbuf(n * 2 * H);
+    norm_ = fbuf(n * H);
+    gate_ = fbuf(n * H);
+    low_ = fbuf(n * 256);
+    inject_ = fbuf(n * 4);
+    emb_ = fbuf(n * E);
+    value_buf_ = fbuf(n * E);
+    gated_ = fbuf(n * H);
 }
 
-size_t Qwen4::recurrent_floats() const { return Qwen35::recurrent_floats()+history; }
+size_t Qwen4::recurrent_floats() const { return Qwen35::recurrent_floats() + history; }
 
-void Qwen4::save_layer(int il,int64_t pos,uint8_t* dst) {
-    Qwen35::save_layer(il,pos,dst);
-    if (il!=1) return;
-    const size_t off=Qwen35::recurrent_floats();
-    ck(cudaMemcpyAsync(dst+off*sizeof(float),state_+off,history*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),"save PLE");
+void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
+    Qwen35::save_layer(il, pos, dst);
+    if (il != 1)
+        return;
+    const size_t off = Qwen35::recurrent_floats();
+    ck(cudaMemcpyAsync(dst + off * sizeof(float), state_ + off, history * sizeof(float), cudaMemcpyDeviceToHost,
+                       cs(st_)),
+       "save PLE");
 }
 
-void Qwen4::mix(const Mix& m,float* r,int n,float* out) {
-    q4_run(st_,4*n,{{r,fp(m.norm),norm_},0,n});
-    lin(m.down,norm_,low_,n);
-    if (m.inject.p) lin(m.inject,norm_,inject_,n);
-    q4_run(st_,n,{{low_},1,n});
-    lin(m.up,low_,gate_,n);
-    q4_run(st_,n,{{norm_,gate_,out},2,n});
+void Qwen4::mix(const Mix& m, float* r, int n, float* out) {
+    q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, 0, n});
+    lin(m.down, norm_, low_, n);
+    if (m.inject.p)
+        lin(m.inject, norm_, inject_, n);
+    q4_run(st_, n, {{low_}, 1, n});
+    lin(m.up, low_, gate_, n);
+    q4_run(st_, n, {{norm_, gate_, out}, 2, n});
 }
 
 void Qwen4::ple(int n) {
-    const size_t off=Qwen35::recurrent_floats();
-    float* past=state_+off;
-    float* ids=past+9*H;
-    float prev[2]={248044,248044};
-    if (pos_) {
-        ck(cudaMemcpyAsync(prev,ids,sizeof(prev),cudaMemcpyDeviceToHost,cs(st_)),"PLE history");
-        ck(cudaStreamSynchronize(cs(st_)),"PLE history");
-    }
-    host_.resize(size_t(n)*(E+2));
-    float* tail=host_.data()+size_t(n)*E;
-    for (int i=0;i<n;++i) {
-        uint64_t hash=uint64_t(tok_[i])*mult_[0];
-        bool cut=false;
-        for (int k=1;k<=2;++k) {
-            cut=cut || prev[2-k]==248044;
-            hash^=uint64_t(cut ? 248044 : prev[2-k])*mult_[k];
-            for (int h=(k-1)*8;h<k*8;++h) {
-                const auto* row=table_+(offset_[h]+hash%vocab_[h])*row_bytes_;
-                for (int j=0;j<4;++j) decode_(row+j*row_bytes_/4,host_.data()+i*E+h*128+j*32);
+    const size_t off = Qwen35::recurrent_floats();
+    float* past = state_ + off;
+    float* ids = past + 9 * H;
+    float prev[2] = {248044, 248044};
+    if (pos_)
+        ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
+    // The stream may still be reading host_ even at position zero after a reset.
+    ck(cudaStreamSynchronize(cs(st_)), "PLE history");
+    host_.resize(size_t(n) * (E + 2));
+    float* tail = host_.data() + size_t(n) * E;
+    for (int i = 0; i < n; ++i) {
+        uint64_t hash = uint64_t(tok_[i]) * mult_[0];
+        bool cut = false;
+        for (int k = 1; k <= 2; ++k) {
+            cut = cut || prev[2 - k] == 248044;
+            hash ^= uint64_t(cut ? 248044 : prev[2 - k]) * mult_[k];
+            for (int h = (k - 1) * 8; h < k * 8; ++h) {
+                const auto* row = table_ + (offset_[h] + hash % vocab_[h]) * row_bytes_;
+                for (int j = 0; j < 4; ++j)
+                    decode_(row + j * row_bytes_ / 4, host_.data() + i * E + h * 128 + j * 32);
             }
         }
-        tail[2*i]=prev[0]=prev[1];
-        tail[2*i+1]=prev[1]=float(tok_[i]);
+        tail[2 * i] = prev[0] = prev[1];
+        tail[2 * i + 1] = prev[1] = float(tok_[i]);
     }
-    ck(cudaMemcpyAsync(emb_,host_.data(),size_t(n)*E*sizeof(float),cudaMemcpyHostToDevice,cs(st_)),"PLE rows");
-    lin(key_,emb_,gate_,n);
-    lin(value_,emb_,value_buf_,n);
-    q4_run(st_,4*n,{{gate_,fp(kn_),gate_},0,n});
-    q4_run(st_,4*n,{{r_,fp(qn_),norm_},0,n});
-    q4_run(st_,4*n,{{gate_,norm_,gated_,value_buf_},4,n});
-    q4_run(st_,4*n,{{gated_,fp(cn_),norm_},0,n});
-    int start=0, snap=0;
-    for (int i=0;i<n;++i) {
-        bool keep=i<32 && (snap_bits_ & (1u<<i));
-        if (!keep && i!=n-1) continue;
-        q4_run(st_,32,{{r_+start*H,norm_+start*H,gated_+start*H,fp(conv_),past},5,i+1-start});
-        ck(cudaMemcpyAsync(ids,tail+2*i,2*sizeof(float),cudaMemcpyHostToDevice,cs(st_)),"PLE token IDs");
-        if (keep) ck(cudaMemcpyAsync(snap_at_ + rec_n_ * (snap++) + off,past,history*sizeof(float),cudaMemcpyDeviceToDevice,cs(st_)),"snapshot PLE");
-        start=i+1;
+    ck(cudaMemcpyAsync(emb_, host_.data(), size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE rows");
+    lin(key_, emb_, gate_, n);
+    lin(value_, emb_, value_buf_, n);
+    q4_run(st_, 4 * n, {{gate_, fp(kn_), gate_}, 0, n});
+    q4_run(st_, 4 * n, {{r_, fp(qn_), norm_}, 0, n});
+    q4_run(st_, 4 * n, {{gate_, norm_, gated_, value_buf_}, 4, n});
+    q4_run(st_, 4 * n, {{gated_, fp(cn_), norm_}, 0, n});
+    int start = 0, snap = 0;
+    for (int i = 0; i < n; ++i) {
+        bool keep = i < 32 && (snap_bits_ & (1u << i));
+        if (!keep && i != n - 1)
+            continue;
+        q4_run(st_, 32, {{r_ + start * H, norm_ + start * H, gated_ + start * H, fp(conv_), past}, 5, i + 1 - start});
+        ck(cudaMemcpyAsync(ids, tail + 2 * i, 2 * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "PLE token IDs");
+        if (keep)
+            ck(cudaMemcpyAsync(snap_at_ + rec_n_ * (snap++) + off, past, history * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs(st_)),
+               "snapshot PLE");
+        start = i + 1;
     }
 }
 
-void Qwen4::layer_head(Layer& l,int il,int n) {
-    if (il==1) ple(n);
-    mix(mixes_[il].attention,r_,n,xn_);
-    kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
-    auto& b=blocks_[il];
-    if (b.gdn) gdn(b,n);
-    else sparse_attention(il,int(pos_),n);
-    q4_run(st_,4*n,{{r_,inject_,ao_},3,n});
-    mix(mixes_[il].ffn,r_,n,xn_);
-    kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
-    if (!batched(l,n)) moe_router(l,n);
+void Qwen4::layer_head(Layer& l, int il, int n) {
+    if (il == 1)
+        ple(n);
+    mix(mixes_[il].attention, r_, n, xn_);
+    kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+    auto& b = blocks_[il];
+    if (b.gdn)
+        gdn(b, n);
+    else
+        sparse_attention(il, int(pos_), n);
+    q4_run(st_, 4 * n, {{r_, inject_, ao_}, 3, n});
+    mix(mixes_[il].ffn, r_, n, xn_);
+    kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+    if (!batched(l, n))
+        moe_router(l, n);
 }
 
-void Qwen4::layer_tail(Layer&,int,int n) { q4_run(st_,4*n,{{r_,inject_,fo_},3,n}); }
-void Qwen4::output_rows(int first,int n,float* h) {
-    float* residual=r_+size_t(first)*H;
+void Qwen4::layer_tail(Layer&, int, int n) { q4_run(st_, 4 * n, {{r_, inject_, fo_}, 3, n}); }
+void Qwen4::output_rows(int first, int n, float* h) {
+    float* residual = r_ + size_t(first) * H;
     // Verification can reject the second token. Store both pre-head residuals
     // until keep() tells draft_rows which one becomes the next draft input.
-    if (draft_) ck(cudaMemcpyAsync(hn_+H,residual,size_t(n)*H*sizeof(float),cudaMemcpyDeviceToDevice,cs(st_)),"MTP residuals");
-    mix(head_,residual,n,h);
+    if (draft_)
+        ck(cudaMemcpyAsync(hn_ + H, residual, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "MTP residuals");
+    mix(head_, residual, n, h);
 }
 
 void Qwen4::load_drafter() {
-    auto part=[&](const char* name,int in,int out,Want want) {
-        return upload(tensor(n_layer_,name),blk(n_layer_,name),in,out,want);
+    auto part = [&](const char* name, int in, int out, Want want) {
+        return upload(tensor(n_layer_, name), blk(n_layer_, name), in, out, want);
     };
-    d_proj_=part("nextn.eh_proj.weight",2*E,E,kAnyMat);
-    d_enorm_=part("nextn.enorm.weight",E,1,kF32);
-    d_hnorm_=part("nextn.hnorm.weight",H,1,kF32);
+    d_proj_ = part("nextn.eh_proj.weight", 2 * E, E, kAnyMat);
+    d_enorm_ = part("nextn.enorm.weight", E, 1, kF32);
+    d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
 }
 
-void Qwen4::project_draft(const int32_t* tokens,int first,int n) {
-    draft_embeddings(tokens,pos_+first,n);
-    rms_norm(cur_,fp(d_enorm_),emb_,E,n,rms_eps_,st_);
-    q4_run(st_,4*n,{{hn_+size_t(first)*H,fp(d_hnorm_),norm_},0,n});
-    q4_run(st_,4*n,{{emb_,norm_,joined_},12,n});
+void Qwen4::project_draft(const int32_t* tokens, int first, int n) {
+    draft_embeddings(tokens, pos_ + first, n);
+    rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
+    q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, 0, n});
+    q4_run(st_, 4 * n, {{emb_, norm_, joined_}, 12, n});
     // Each stream projects independently. Bound each call by the MMQ scratch row count.
-    for (int at=0;at<4*n;at+=n) lin(d_proj_,joined_+size_t(at)*2*E,r_+size_t(at)*E,n);
-    mix(mixes_[n_layer_].attention,r_,n,xn_);
-    kernels::native_quantize_q8_1(xn_,xq_,n*E,1,st_);
-    sparse_attention(n_layer_,int(pos_)+first,n);
+    for (int at = 0; at < 4 * n; at += n)
+        lin(d_proj_, joined_ + size_t(at) * 2 * E, r_ + size_t(at) * E, n);
+    mix(mixes_[n_layer_].attention, r_, n, xn_);
+    kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
+    sparse_attention(n_layer_, int(pos_) + first, n);
 }
 
-void Qwen4::draft_rows(const int32_t* tokens,int first,int n) {
-    if (first<n) project_draft(tokens+first,first,n-first);
-    ck(cudaMemcpyAsync(hn_,hn_+size_t(n)*H,H*sizeof(float),cudaMemcpyDeviceToDevice,cs(st_)),"keep MTP residual");
-    ahead_pos_=-1;
+void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
+    if (first < n)
+        project_draft(tokens + first, first, n - first);
+    ck(cudaMemcpyAsync(hn_, hn_ + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+       "keep MTP residual");
+    ahead_pos_ = -1;
 }
 
-void Qwen4::draft_step(int32_t token,int i) {
-    if (i) throw std::logic_error("Qwen4 accepts one draft candidate");
-    project_draft(&token,0,1);
-    q4_run(st_,4,{{r_,inject_,ao_},3,1});
-    mix(mixes_[n_layer_].ffn,r_,1,xn_);
-    kernels::native_quantize_q8_1(xn_,xq_,E,1,st_);
-    auto& l=layers_[n_layer_];
-    moe_router(l,1);
-    ck(cudaEventRecord((cudaEvent_t)ev_,cs(st_)),"MTP router");
-    moe_shared(l,n_layer_,1);
-    tok_=nullptr;
-    if (moe(l,n_layer_,1)) moe_add(1);
-    layer_tail(l,n_layer_,1);
-    mix(draft_head_,r_,1,xn_);
-    lin(output_,xn_,logits_,1);
-    finish_logits(logits_,1);
+void Qwen4::draft_step(int32_t token, int i) {
+    if (i)
+        throw std::logic_error("Qwen4 accepts one draft candidate");
+    project_draft(&token, 0, 1);
+    q4_run(st_, 4, {{r_, inject_, ao_}, 3, 1});
+    mix(mixes_[n_layer_].ffn, r_, 1, xn_);
+    kernels::native_quantize_q8_1(xn_, xq_, E, 1, st_);
+    auto& l = layers_[n_layer_];
+    moe_router(l, 1);
+    ck(cudaEventRecord((cudaEvent_t)ev_, cs(st_)), "MTP router");
+    moe_shared(l, n_layer_, 1);
+    tok_ = nullptr;
+    if (moe(l, n_layer_, 1))
+        moe_add(1);
+    layer_tail(l, n_layer_, 1);
+    mix(draft_head_, r_, 1, xn_);
+    lin(output_, xn_, logits_, 1);
+    finish_logits(logits_, 1);
 }
 
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
-    for (size_t il=0;il<index_.size();++il)
-        if (!blocks_[il].gdn) index_[il].rows=static_cast<float*>(kv_alloc(256*sizeof(float),1));
+    for (size_t il = 0; il < index_.size(); ++il)
+        if (!blocks_[il].gdn)
+            index_[il].rows = static_cast<float*>(kv_alloc(256 * sizeof(float), 1));
 }
 
-size_t Qwen4::card_row_bytes() const {
-    return Qwen35::card_row_bytes()+size_t(n_attn_)*256*sizeof(float);
+size_t Qwen4::card_row_bytes() const { return Qwen35::card_row_bytes() + size_t(n_attn_) * 256 * sizeof(float); }
+
+void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+    Qwen35::save_card_rows(first, n, dst);
+    dst += n * Qwen35::card_row_bytes();
+    for (auto& idx : index_)
+        if (idx.rows && n) {
+            ck(cudaMemcpy(dst, idx.rows + first * 256, n * 256 * sizeof(float), cudaMemcpyDeviceToHost), "save QSA");
+            dst += n * 256 * sizeof(float);
+        }
 }
 
-void Qwen4::save_card_rows(int64_t first,int64_t n,uint8_t* dst) {
-    Qwen35::save_card_rows(first,n,dst);
-    dst+=n*Qwen35::card_row_bytes();
-    for (auto& idx:index_) if (idx.rows && n) {
-        ck(cudaMemcpy(dst,idx.rows+first*256,n*256*sizeof(float),cudaMemcpyDeviceToHost),"save QSA");
-        dst+=n*256*sizeof(float);
-    }
+void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    Qwen35::load_card_rows(src, from, count, first, n);
+    src += count * Qwen35::card_row_bytes();
+    for (auto& idx : index_)
+        if (idx.rows && n) {
+            ck(cudaMemcpy(idx.rows + first * 256, src + (first - from) * 256 * sizeof(float), n * 256 * sizeof(float),
+                          cudaMemcpyHostToDevice),
+               "load QSA");
+            src += count * 256 * sizeof(float);
+        }
 }
 
-void Qwen4::load_card_rows(const uint8_t* src,int64_t from,int64_t count,int64_t first,int64_t n) {
-    Qwen35::load_card_rows(src,from,count,first,n);
-    src+=count*Qwen35::card_row_bytes();
-    for (auto& idx:index_) if (idx.rows && n) {
-        ck(cudaMemcpy(idx.rows+first*256,src+(first-from)*256*sizeof(float),n*256*sizeof(float),cudaMemcpyHostToDevice),"load QSA");
-        src+=count*256*sizeof(float);
-    }
-}
-
-void Qwen4::sparse_attention(int il,int pos,int n) {
-    auto& idx=index_[il];
-    auto& b=blocks_[il];
-    lin(idx.k,xn_,low_,n,xq_);
-    q4_run(st_,n,{{low_,idx.rows},6,n,pos});
-    q4_run(st_,n,{{idx.rows,fp(idx.kn)},7,n,pos,0,theta_scale_});
+void Qwen4::sparse_attention(int il, int pos, int n) {
+    auto& idx = index_[il];
+    auto& b = blocks_[il];
+    lin(idx.k, xn_, low_, n, xq_);
+    q4_run(st_, n, {{low_, idx.rows}, 6, n, pos});
+    q4_run(st_, n, {{idx.rows, fp(idx.kn)}, 7, n, pos, 0, theta_scale_});
     // Up to 512 previous pools plus the current tail, every causal key is live.
-    if (pos+n<=2052) return attn(b,il,pos,n);
-    lin(idx.q,xn_,norm_,n,xq_);
-    head_norm_rope(norm_,128,fp(idx.qn),gate_,128,4,64,theta_scale_,pos,n,rms_eps_,st_);
-    const int stride=pos+n, pools=(stride+3)/4;
-    q4_run(st_,n*pools,{{gate_,idx.rows,selection_},8,n,pos,pools});
-    q4_run(st_,n,{{selection_},9,n,pos,pools});
-    lin(b.wq,xn_,qg_,n,xq_);
-    head_norm_rope(qg_,512,fp(b.q_norm),q_,256,16,64,theta_scale_,pos,n,rms_eps_,st_);
-    attn_store(b,pos,n);
-    for (int at=0;at<n;at+=chunk_) {
-        int m=std::min(n-at,chunk_);
-        q4_run(st_,m*16*((stride+7)/8),{{q_+at*4096,b.keys,selection_+at*pools,score_},10,m,pos+at,stride});
-        q4_run(st_,m*16,{{score_,b.vals,att_+at*4096},11,m,pos+at,stride});
+    if (pos + n <= 2052)
+        return attn(b, il, pos, n);
+    lin(idx.q, xn_, norm_, n, xq_);
+    head_norm_rope(norm_, 128, fp(idx.qn), gate_, 128, 4, 64, theta_scale_, pos, n, rms_eps_, st_);
+    const int stride = pos + n, pools = (stride + 3) / 4;
+    q4_run(st_, n * pools, {{gate_, idx.rows, selection_}, 8, n, pos, pools});
+    q4_run(st_, n, {{selection_}, 9, n, pos, pools});
+    lin(b.wq, xn_, qg_, n, xq_);
+    head_norm_rope(qg_, 512, fp(b.q_norm), q_, 256, 16, 64, theta_scale_, pos, n, rms_eps_, st_);
+    attn_store(b, pos, n);
+    for (int at = 0; at < n; at += chunk_) {
+        int m = std::min(n - at, chunk_);
+        q4_run(st_, m * 16 * ((stride + 7) / 8),
+               {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, 10, m, pos + at, stride});
+        q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, 11, m, pos + at, stride});
     }
-    mul_sigmoid(att_,qg_+256,256,n*16,512,false,st_);
-    lin(b.wo,att_,ao_,n);
+    mul_sigmoid(att_, qg_ + 256, 256, n * 16, 512, false, st_);
+    lin(b.wo, att_, ao_, n);
 }
-}
+} // namespace strata::poly
