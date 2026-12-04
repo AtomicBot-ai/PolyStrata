@@ -27,10 +27,10 @@ def response(p, end, command=None):
     raise RuntimeError(f"engine stopped before {end}")
 
 
-def generate(p, prompt, limit):
+def generate(p, prompt, limit, sampling="temperature=0"):
     start = time.perf_counter()
     fields, ids, times = response(
-        p, "DONE", f"GEN {limit} temperature=0 " + ",".join(prompt)
+        p, "DONE", f"GEN {limit} {sampling} " + ",".join(prompt)
     )
     if len(ids) != int(fields[1]) or len(ids) < 2 or fields[5] == "nonfinite":
         raise RuntimeError(fields)
@@ -57,7 +57,11 @@ def run(a, mtp, candidate, prompt):
     attention = candidate and a.compare != "graphs"
     mix = {"both": "1", "bf16": "bf16"}.get(a.compare, "0") if candidate else "0"
     decode = a.compare == "decode"
-    paired = a.compare == "paired"
+    grouped = a.compare == "grouped"
+    paired = a.compare == "paired" or grouped
+    # With just one candidate the host sampler still picks argmax, but
+    # reads logits and therefore runs keep and draft separately.
+    sampling = "temperature=1 top_k=1" if grouped and not candidate else "temperature=0"
     if decode or paired:
         attention, mix = True, "bf16"
     tag = f"mtp{mtp}-{a.compare}{candidate}"
@@ -93,10 +97,13 @@ def run(a, mtp, candidate, prompt):
         STRATA_POLY_QWEN4_CUDA_GRAPHS=str(int(candidate or a.compare != "graphs")),
         STRATA_POLY_QWEN4_CUDA_ATTN=str(int(attention)),
         STRATA_POLY_QWEN4_CUDA_MIX=mix,
-        STRATA_POLY_QWEN4_CUDA_MTP=str(int(paired and candidate)),
+        STRATA_POLY_QWEN4_CUDA_MTP=str(int(grouped or (paired and candidate))),
+        STRATA_POLY_QWEN4_CUDA_GROUP=str(int(grouped)),
         STRATA_POLY_QWEN4_CUDA_PASS=str(int(decode and candidate)),
         STRATA_POLY_QWEN4_CUDA_QFUSE=str(int(decode and candidate)),
     )
+    if grouped:
+        env.update(STRATA_EXP_MODE="8", STRATA_Q80_ROWS1="1", STRATA_POLY_QWEN4_TRACE="1")
     with (
         (a.out / (tag + ".log")).open("x") as log,
         subprocess.Popen(
@@ -110,15 +117,15 @@ def run(a, mtp, candidate, prompt):
     ):
         try:
             response(p, "READY")
-            generate(p, prompt, 12 if a.compare == "graphs" else 16)
+            generate(p, prompt, 12 if a.compare == "graphs" else 16, sampling)
             samples = []
             # The minimum parking length excludes the short timing requests.
             for i in range(a.samples):
                 if a.compare == "graphs":
                     generate(p, [str(42 + i), "43"], 4)
                 else:
-                    generate(p, ["42", "43"], 3)
-                row = generate(p, prompt, 128)
+                    generate(p, ["42", "43"], 3, sampling)
+                row = generate(p, prompt, 128, sampling)
                 if (
                     row["reused"]
                     or len(row["ids"]) != 128
@@ -142,7 +149,7 @@ def run(a, mtp, candidate, prompt):
             if a.boundary:
                 # Enter sparse selection during decode, after replaying index
                 # writes. A prefill beyond the cutoff would miss stale positions.
-                boundary = generate(p, a.boundary, 48)
+                boundary = generate(p, a.boundary, 48, sampling)
                 if len(boundary["ids"]) != 48 or (mtp and not boundary["offered"]):
                     raise RuntimeError("boundary request ended early or did not draft")
                 (a.out / (tag + "-boundary.json")).write_text(json.dumps(boundary))
@@ -192,12 +199,13 @@ if __name__ == "__main__":
     ap.add_argument("--prompt-batch", type=int)
     ap.add_argument(
         "--compare",
-        choices=("graphs", "attention", "both", "bf16", "decode", "paired"),
+        choices=("graphs", "attention", "both", "bf16", "decode", "paired", "grouped"),
         default="graphs",
         help=(
             "compare graphs against direct execution, or attention, both, or BF16 against graphs. "
             "decode and paired keep attention and mixer settings fixed and compare "
-            "single-token and MTP replay respectively"
+            "single-token and MTP replay respectively. grouped checks joined GPU "
+            "drafting against host top-1 with the same grouped experts"
         ),
     )
     ap.add_argument(
@@ -239,7 +247,11 @@ if __name__ == "__main__":
         ap.error("decode requires drafting off")
     a.out.mkdir()
     failed = False
-    modes = (0,) if a.compare == "decode" else (1,) if a.mtp_only or a.compare == "paired" else (0, 1)
+    modes = (0, 1)
+    if a.compare == "decode":
+        modes = (0,)
+    elif a.mtp_only or a.compare in ("paired", "grouped"):
+        modes = (1,)
     for mtp in modes:
         (base, before), (replay, after) = [run(a, mtp, g, prompt) for g in (0, 1)]
         if before:
@@ -254,7 +266,16 @@ if __name__ == "__main__":
         if a.samples > 1:
             print("repeatable within each mode", stable, flush=True)
         resident = all(r["gpu"] == r["total"] for r in base + replay)
-        failed |= (fixed or (a.compare in ("decode", "paired") and resident)) and (not all(matches) or not all(stable))
+        if a.compare == "grouped":
+            logs = [(a.out / f"mtp1-grouped{i}.log").read_text(errors="replace") for i in (0, 1)]
+            joined = "Qwen4 draft rows=2 graph=1"
+            if not all("Qwen4 grouped experts" in log for log in logs):
+                raise RuntimeError("grouped expert path missing")
+            if joined in logs[0] or (resident and joined not in logs[1]):
+                raise RuntimeError("unexpected joined draft graph coverage")
+            print("joined draft graph exercised", joined in logs[1], flush=True)
+        strict = fixed or (a.compare in ("decode", "paired", "grouped") and resident)
+        failed |= strict and (not all(matches) or not all(stable))
     if failed:
         raise SystemExit(
             "outputs differ; inspect repeatability, placement and boundary results"

@@ -9,6 +9,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #endif
 #include <cstring>
 #include <cstdlib>
@@ -539,7 +540,7 @@ void Qwen4::load_drafter() {
     d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
 }
 
-void Qwen4::project_draft(int first, int n, bool store_only) {
+void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
     q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});
     q4_run(st_, 4 * n, {{emb_, norm_, joined_}, Q4Op::JoinDraft, n});
@@ -549,13 +550,13 @@ void Qwen4::project_draft(int first, int n, bool store_only) {
         lin(d_proj_, joined_ + size_t(at) * 2 * E, r_ + size_t(at) * E, batch);
     if (!mix(mixes_[n_layer_].attention, r_, n, xn_))
         kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
-    sparse_attention(n_layer_, int(pos_) + first, n, store_only);
+    sparse_attention(n_layer_, int(pos_) + offset, n, store_only);
 }
 
 void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     if (first < n) {
         draft_embeddings(tokens + first, pos_ + first, n - first);
-        project_draft(first, n - first, staged_ids_ && !kv_ring());
+        project_draft(first, n - first, staged_ids_ && !kv_ring(), first);
     }
     ck(cudaMemcpyAsync(hn_, hn_ + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
        "keep MTP residual");
@@ -566,6 +567,17 @@ void Qwen4::draft_step(int32_t token, int i) {
     if (i)
         throw std::logic_error("Qwen4 accepts one draft candidate");
     draft_embeddings(&token, pos_, 1);
+    run_draft(resident_draft(), 1);
+}
+
+bool Qwen4::joined_draft(const int32_t* tokens) {
+    if (!pair_plan_enabled() || pos_ + 2 > 2052 || buf_rows_ < 2 || !resident_draft()) return false;
+    draft_embeddings(tokens, pos_, 2);
+    run_draft(true, 2);
+    return true;
+}
+
+bool Qwen4::resident_draft() {
     auto& l = layers_[n_layer_];
     // The draft layer is outside the trunk slot table. Only use its own
     // indirect table while every expert is resident. Refresh after a resize.
@@ -577,8 +589,25 @@ void Qwen4::draft_step(int32_t token, int i) {
         last_draft_slots_ = l.slot;
         h2d(draft_slots_, last_draft_slots_.data(), last_draft_slots_.size() * sizeof(void*));
     }
+    return resident;
+}
+
+void Qwen4::run_draft(bool resident, int rows) {
+    auto& l = layers_[n_layer_];
     const auto step = [&] {
-        project_draft(0, 1, false);
+        // As in Strata's capture_round, both cells populate KV. Only the
+        // last row needs the expert block and vocabulary projection.
+        project_draft(rows - 1, rows, false, 0);
+        if (rows == 2) {
+            auto last = [&](float* dst, const float* src, int width) {
+                ck(cudaMemcpyAsync(dst, src, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                   "select draft row");
+            };
+            last(hn_, hn_ + 2 * H, H);
+            last(r_, r_ + H, H);
+            last(inject_, inject_ + 4, 4);
+            last(ao_, ao_ + E, E);
+        }
         q4_run(st_, 4, {{r_, inject_, ao_}, Q4Op::Inject, 1});
         if (!mix(mixes_[n_layer_].ffn, r_, 1, xn_))
             kernels::native_quantize_q8_1(xn_, xq_, E, 1, st_);
@@ -600,14 +629,43 @@ void Qwen4::draft_step(int32_t token, int i) {
     };
     if (resident) {
         tok_ = nullptr;
-        replay_resident_draft(step);
+        replay_resident_draft(step, rows);
         stats_.gpu_experts += n_used_;
     } else step();
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* slots) {
+    if (!pair_plan_ || n_used_ != 8 || n_ff_exp_ != 512 || l.mixed() || !std::isinf(clamp_exp_[il]) || !l.h_s_gate.empty() ||
+        !l.h_s_up.empty() || !l.h_s_down.empty() || !kernels::native_expert_supported(l.gu_type, l.d_type, E, 512))
+        return false;
+    const auto layout = kernels::native_expert_layout(l.gu_type, l.d_type, E, 512);
+    if (layout.tail_off || layout.up_off != l.gu_bytes || layout.down_off != l.gu2() ||
+        layout.bytes != l.gu2() + l.d_bytes) return false;
+    auto* p = static_cast<Q4PairPlan*>(pair_plan_);
+    const unsigned bit = il == n_layer_ ? 1u : unsigned(n) << 1;
+    if (!(traced_groups_ & bit)) {
+        traced_groups_ |= bit;
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 grouped experts layer=%d rows=%d\n", il, n);
+    }
+    q4_plan_pair(st_, p, slots, d_ids_, n * 8);
+    kernels::native_expert_grouped(layout, p->ptr, p->start, &p->count, p->dst, p->token, n * 8, n * 8,
+                                   xq_, pair_scratch_, d_, st_);
+    return true;
+}
+#endif
+
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
     if (pass_replay_ && draft_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        const char* group = std::getenv("STRATA_POLY_QWEN4_CUDA_GROUP");
+        if (group && std::strcmp(group, "1") == 0) {
+            pair_plan_ = dmalloc(sizeof(Q4PairPlan), "Qwen4 expert groups");
+            pair_scratch_ = dmalloc(kernels::native_expert_scratch_bytes(16, 512), "Qwen4 grouped products");
+        }
+#endif
         draft_slots_ = static_cast<void**>(dmalloc(n_expert_ * sizeof(void*), "Qwen4 draft slots"));
         staged_ids_ = static_cast<float*>(dmalloc(4 * sizeof(float), "Qwen4 verification histories"));
     }

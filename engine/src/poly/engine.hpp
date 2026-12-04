@@ -386,6 +386,8 @@ public:
         else eval_picks_ = true;
     }
     void keep(int n);
+    // Commit the window and, when possible, return the next single-token proposal.
+    int keep_predict(int n, int32_t anchor, float* prob);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
     /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
@@ -846,7 +848,10 @@ protected:
     bool card_moe(int n);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false, const void* const* resident = nullptr);
-    void replay_resident_draft(const std::function<void()>& work);
+    virtual bool paired_products(const Layer&, int, int, const void* const*) { return false; }
+    void card_products(const Layer&, int, int, const void* const*);
+    virtual bool joined_draft(const int32_t*) { return false; }
+    void replay_resident_draft(const std::function<void()>& work, int rows = 1);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;

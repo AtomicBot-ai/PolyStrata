@@ -57,7 +57,10 @@ class Qwen4 final : public Qwen35 {
     void load_drafter() override;
     void draft_rows(const int32_t*, int, int) override;
     void draft_step(int32_t, int) override;
-    void project_draft(int first, int n, bool store_only);
+    void project_draft(int first, int n, bool store_only, int offset);
+    bool resident_draft();
+    bool joined_draft(const int32_t*) override;
+    void run_draft(bool resident, int rows);
     void** draft_slots_ = nullptr;
     std::vector<uint8_t*> last_draft_slots_;
     float* joined_ = nullptr;
@@ -72,6 +75,15 @@ class Qwen4 final : public Qwen35 {
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override { return pass_replay_ && draft_; }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    bool paired_products(const Layer&, int, int, const void* const*) override;
+    unsigned traced_groups_ = 0;
+    void* pair_plan_ = nullptr;
+    void* pair_scratch_ = nullptr;
+    bool pair_plan_enabled() const { return pair_plan_ != nullptr; }
+#else
+    bool pair_plan_enabled() const { return false; }
+#endif
     bool paired_bells() const override { return pass_replay_ && draft_ && opt_.defer_rank < 0; }
     float* staged_ids_ = nullptr;
     bool pass_replay_ = false, fuse_quant_ = false;

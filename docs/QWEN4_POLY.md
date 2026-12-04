@@ -112,6 +112,28 @@ draft router and can send verification misses to the CPU. Poly tracks draft
 timings separately for full and partial placement so a slow hybrid request
 does not suppress proposals once the cache grows back.
 
+For the opt-in CUDA path marked `grouped`, keep the paired settings and add
+the following on the RTX 5090 Laptop used here.
+
+```powershell
+$env:STRATA_POLY_QWEN4_CUDA_GROUP = "1"
+$env:STRATA_EXP_MODE = "8"
+```
+
+Poly resolves the current slot addresses for each group of one or two rows.
+Compatible layers use Strata's native grouped products, including the draft
+layer when resident. Other layouts keep the existing products. Placement,
+CPU misses and eviction still go through Poly. Set `STRATA_POLY_QWEN4_TRACE=1`
+to log the first grouped calls and draft graph sizes.
+
+After accepting a pair in greedy decoding, the first draft cell already
+exists. When the next cell fits and all experts are resident, one graph writes
+the outstanding cell and the next anchor, then runs the experts and output
+projection only for the anchor. Poly computes attention for both rows.
+Rejection, cache growth, partial placement and the sparse cutoff retain the
+separate commit and draft steps. Grouped products can change rounding and
+the resulting tokens. This option is off by default.
+
 The CSV uses the first 43-token example in `tools/bench/qwen4_metal.py`, greedy
 sampling and three 128-token replies after warmup. Each request read all 43 tokens.
 TTFT measures native request to first streamed token. Decode counts the remaining
@@ -145,6 +167,27 @@ Median time from request to token 128, computed per request, was 772, 656
 and 781 ms for paired Poly in IQ2, IQ3 and Compact order. Strata with MTP
 took 767, 740 and 830 ms. Strata decoded faster on all three.
 
+With grouped products, median time to token 128 was 735, 618 and 772 ms
+respectively. Logs confirmed two-row draft graphs on IQ2 and IQ3. Their
+first differences from Strata were at token 93 and 98. Compact used CPU
+experts and separate draft steps. Its three replies differed and its decode
+range was 139–203 tokens/s. Its median TTFT increased from 107 to 125 ms
+relative to paired Poly. The Strata and paired rows are earlier runs on the
+same MSI with the same prompt and limits.
+
+For the same 43 input tokens, the engines reported these median prompt
+rates in tokens/s. They exclude token generation. Fixed request costs matter
+on such short prompts.
+
+| Quantization | Paired Poly | Grouped Poly | Strata with MTP |
+| --- | ---: | ---: | ---: |
+| IQ2_XS | 456.0 | 455.5 | 227.0 |
+| IQ3_S | 634.1 | 652.8 | 239.4 |
+| Q4_K_M-Compact | 507.5 | 485.8 | 217.3 |
+
+One grouped IQ3 request with 2036 fresh tokens reached 1195.9 tokens/s
+(1702 ms, context 4096). We have no matching long Strata run here.
+
 To compare the original replay with both changes, save the first example's IDs
 as space-separated numbers. Use a new output directory each time.
 
@@ -166,6 +209,24 @@ Use `--compare paired` for MTP with the same boundary and reserve arguments.
 The script holds the mixer and attention settings constant. It checks short
 outputs with all experts resident and compares the long continuation before
 and after resizing. Different adaptive windows can change the output.
+
+Use `--compare grouped` with the same arguments to compare token IDs with
+the same grouped arithmetic on both sides. The reference selects the best
+token on the host (top-k of one), which keeps commit and draft separate.
+The candidate uses greedy device picks. Host logit transfer adds latency,
+so this check cannot isolate the speed of joining the steps.
+
+On MSI the grouped IQ3 candidate differed from the earlier ungrouped
+reference on both prompts, so that comparison failed its exact ID check.
+With grouped products on both sides, the separate host top-1 reference
+matched all 128 short and 48 boundary IDs from the candidate. The logs
+showed a two-row draft graph only for the candidate. This checks those
+continuations, not all prompts or model quality.
+
+Raising the reserve reduced 10496 slots to 6948 and the pressure guard
+trimmed them to 6926. The CPU handled 858 of 15720 calls. After restoring
+all slots, the engine reused 2035 prompt tokens and reproduced all 48
+boundary IDs. All 17520 expert calls then ran on the GPU.
 
 In the paired IQ3 check, the reserve reduced the cache from 10496 to 6949
 slots. The CPU handled 1101 of 16032 expert calls during the hybrid request.

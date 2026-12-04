@@ -7167,6 +7167,20 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #else
     if (opt_.metal_optimize && n <= 2 && metal_decode_experts(L, il, n, table)) return true;
 #endif
+    if (n > 2 || !paired_products(L, il, n, table)) card_products(L, il, n, table);
+    if (moe_sum_later(n)) moe_left_ = true;
+    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+#if !defined(STRATA_GPU_METAL)
+    if (rings) {
+        if (defer_active) bell_apply_deferred(prev_il, prev_pass, il, n);
+        else bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
+    }
+#endif
+    return true;
+}
+
+void Engine::card_products(const Layer& L, int il, int n, const void* const* table) {
+    const int rr = n * n_used_;
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if !defined(STRATA_GPU_METAL)
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
@@ -7194,15 +7208,6 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
-    if (moe_sum_later(n)) moe_left_ = true;
-    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
-#if !defined(STRATA_GPU_METAL)
-    if (rings) {
-        if (defer_active) bell_apply_deferred(prev_il, prev_pass, il, n);
-        else bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
-    }
-#endif
-    return true;
 }
 
 bool Engine::bell_on(int n) const {
@@ -10994,6 +10999,39 @@ void Engine::took_way(int t, double ms) {
     if (behind && w.ms < other.ms) way_calls_[t] = way_backoff_[t] = 0;   // the other way is behind now
 }
 
+int Engine::keep_predict(int n, int32_t anchor, float* prob) {
+    // Only a fully accepted pair with its first KV already present can skip
+    // keep()'s rollback and catch-up. Never grow or move caches mid-window.
+    if (draft_card_picks() && !split_ && !next_ && n == 2 && win_ == n && ahead_pos_ == pos_ &&
+        ahead_tok_ == win_tok_[0] && anchor >= 0 && anchor < n_vocab_ && pos_ + 3 <= opt_.max_context &&
+        (kv_.empty() || pos_ + 3 <= kv_rows_)) {
+        const int32_t tokens[] = {win_tok_[1], anchor};
+        ++pos_; // first outstanding draft cell
+        bool joined;
+        try {
+            joined = joined_draft(tokens);
+        } catch (...) {
+            --pos_;
+            throw;
+        }
+        if (joined) {
+            likeliest(logits_, draft_rows(), h_guess_, st_);
+            wait_decode("joined draft", true);
+            ++pos_;
+            kv_reach_ = std::max(kv_reach_, pos_ + 1);
+            ahead_pos_ = pos_;
+            ahead_tok_ = anchor;
+            stats_.tokens += n;
+            win_ = 0;
+            *prob = h_guess_->prob;
+            return h_guess_->token;
+        }
+        --pos_;
+    }
+    keep(n);
+    return -1;
+}
+
 void Engine::keep(int n) {
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
     OnCard here(device_, split_);
@@ -11111,12 +11149,16 @@ void Engine::draft_step(int32_t token, int i) {
 
 // A draft is always one row. Zero cannot be a run() pass length. Sharing
 // passes_ also lets graph_room() reclaim this recording under VRAM pressure.
-void Engine::replay_resident_draft(const std::function<void()>& work) {
+void Engine::replay_resident_draft(const std::function<void()>& work, int rows) {
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
     copy2(h_at_, at_, 2 * sizeof(long long) / sizeof(float), nullptr, nullptr, 0, st_);
-    void*& graph = passes_[{0, room_key(1)}];
-    if (!graph) graph = record(work);
+    void*& graph = passes_[{0, room_key(rows), rows}];
+    if (!graph) {
+        graph = record(work);
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 draft rows=%d graph=%d\n", rows, int(graph != nullptr));
+    }
     if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "draft graph");
 }
 
