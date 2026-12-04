@@ -46,7 +46,7 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
-    void shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate = false);
+    void shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate = false, bool pack_shared = false);
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;

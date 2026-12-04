@@ -578,7 +578,9 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
 void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
                       float* alpha, float* beta, const float* dt, const float* a, float* state,
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap);
+                      float* conv_snap, float* state_snap, void* packed = nullptr);
+void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
+void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream);
 #endif
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows
 /// [first[k], first[k] + rows[k]) of the call, its state in state[k], and snap[k], when not null, takes the state as

@@ -38,7 +38,7 @@ class Qwen4 final : public Qwen35 {
     // CPU misses must be added to fo_ before the residual update.
     bool sum_in_tail(const Layer&, int n) const override { return whole_rec_ && !bell_ && n <= 2; }
     void moe_shared(const Layer& l, int il, int n) override {
-        shared_with_router(l, il, n, whole_rec_, sum_in_tail(l, n));
+        shared_with_router(l, il, n, whole_rec_, sum_in_tail(l, n), fuse_quant_ && n <= 2);
     }
 #endif
     void sparse_attention(int, int, int, bool store_only = false);
@@ -105,7 +105,7 @@ class Qwen4 final : public Qwen35 {
     float* staged_ids_ = nullptr;
     bool pass_replay_ = false, fuse_quant_ = false;
     unsigned* mix_counts_ = nullptr;
-    float* prepare_ple(int n, float* ids);
+    float* prepare_ple(int n, float* ids, float* staging = nullptr);
     bool mix(const Mix&, float*, int, float*, const float* add = nullptr);
     void gather_row(int32_t, const float*, float*);
     bool replay_head(int il, int n) const override;
@@ -116,6 +116,7 @@ class Qwen4 final : public Qwen35 {
     bool staged_ = false;
     void reset_call() override { staged_ = false; } // Layer-major reads bypass begin_eval.
     void begin_eval() override;
+    bool whole_pdl() const override;
 #endif
     int sparse_batch_ = 0;
     int *pages_ = nullptr, *cells_ = nullptr, *steps_ = nullptr;

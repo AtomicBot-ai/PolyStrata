@@ -1,5 +1,6 @@
 // A rejected draft must leave the same recurrence as consuming the first token alone.
 #include "strata/poly/kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +62,38 @@ int main() {
     if (std::memcmp(original->past, actual->saved_conv, sizeof(original->past)) ||
         std::memcmp(original->state, actual->saved_state, sizeof(original->state)))
         throw std::runtime_error("rejected draft would restore the wrong state");
+    // Compare the bytes consumed by the next projection, including the
+    // half-precision scale and sum, against the separate native quantizer.
+    using namespace strata::poly;
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    void *packed, *plain;
+    const size_t bytes = strata::kernels::native_q8_1_bytes(channels);
+    check(cudaMallocManaged(&packed, bytes));
+    check(cudaMallocManaged(&plain, bytes));
+    auto compare = [&](const float* values, int n, const char* error) {
+        strata::kernels::native_quantize_q8_1(values, plain, n, 1, stream);
+        check(cudaStreamSynchronize(stream));
+        if (std::memcmp(packed, plain, strata::kernels::native_q8_1_bytes(n))) throw std::runtime_error(error);
+    };
+    auto& b = *actual;
+    b = *original;
+    *expected = b;
+    reference(*expected, 2);
+    check(cudaDeviceSynchronize());
+    qwen4_gdn_decode(b.proj, b.past, b.conv, b.qkv, b.alpha, b.beta, b.dt, b.decay,
+                     b.state, b.z, b.norm, b.out, 2, 1.e-6f, stream, b.saved_conv, b.saved_state, packed);
+    compare(expected->out, channels, "packed GDN differs");
+    qwen4_swiglu_q8(b.proj, b.z, 0.2f, packed, 1024, stream);
+    swiglu_clamp(b.proj, b.z, b.out, 1024, 0.2f, stream);
+    compare(b.out, 1024, "packed shared expert differs");
+    qwen4_gate_q8(b.z, b.proj + 256, packed, channels, stream);
+    mul_sigmoid(b.z, b.proj + 256, 256, 32, 512, false, stream);
+    compare(b.z, channels, "packed attention differs");
+    check(cudaFree(plain));
+    check(cudaFree(packed));
+    check(cudaStreamDestroy(stream));
+    std::puts("Qwen4 packed activations match the native quantizer");
     for (auto p : {original, expected, actual}) check(cudaFree(p));
     std::puts("Qwen4 CUDA GDN and first-token rollback match the reference");
 }

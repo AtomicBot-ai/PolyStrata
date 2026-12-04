@@ -15,6 +15,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -777,6 +778,9 @@ struct Session {
             float dp[strata::spec::DraftPolicy::kMaxT];
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
+            // Only this request's resident MTP pairs count. Forget old hits
+            // as the subject changes, including after a run of rejections.
+            uint32_t pair_hits = 0, pair_trials = 0;
             int joined_token = -1;
             float joined_prob = 0;
             bool prefetched_draft = false;
@@ -797,17 +801,19 @@ struct Session {
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                // With resident Qwen4 CUDA replay the draft is already paid for.
-                // Dropping it on confidence alone can also record a separate
-                // one-row graph. Keep the normal cost gate for asking, and
-                // recheck placement because the cache can shrink mid-request.
+                // Recheck placement because the cache can shrink mid-request.
+                // CPU misses still use the ordinary timing and confidence gates.
                 bool use_pair = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 use_pair = blocks && card_picks && engine.draft_card_picks() && most == 2 && !k &&
                            engine.cached_experts() == engine.total_experts();
 #endif
-                const bool ready_pair = use_pair && joined_token >= 0;
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once()) || ready_pair;
+                // A probe of single-token speed may have to record a whole
+                // extra graph. Skip that probe while the last 32 pairs earn
+                // more tokens than Guesses estimates the second row costs.
+                const bool keep_pair = use_pair && (joined_token >= 0 || !pair_trials ||
+                    std::popcount(pair_hits) > Guesses::kUnmeasured * std::popcount(pair_trials));
+                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once()) || keep_pair;
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
@@ -849,7 +855,7 @@ struct Session {
                             ++n_d;
                         }
                     } else {
-                        for (int32_t from = t; n_d < max_d && (guesses.wants(n_d) || ready_pair); from = d[n_d++]) {
+                        for (int32_t from = t; n_d < max_d && (guesses.wants(n_d) || keep_pair); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             const bool ready = n_d == 0 && joined_token >= 0;
@@ -894,6 +900,10 @@ struct Session {
                     joined_token = engine.keep_predict(2, t, &joined_prob);
                 else engine.keep(right + 1);
                 kept.read(w, right + 1);
+                if (use_pair && use.t == 2) {
+                    pair_trials = (pair_trials << 1) | 1u;
+                    pair_hits = (pair_hits << 1) | unsigned(right == 1 || !more);
+                }
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);

@@ -2,6 +2,11 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#define STRATA_Q81_FASTMATH_DIV
+#include "strata/kernels/q8_1_finite.hpp"
+#undef STRATA_Q81_FASTMATH_DIV
+#endif
 #include "strata/kernels/dp4a.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -5461,6 +5466,46 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
 namespace {
+// Write the same 36 bytes as native_quantize_q8_1. Keep Poly's IEEE
+// activations and use Strata's fast division only for the quantizer.
+struct Q4Activation {
+    half2 ds;
+    int8_t codes[32];
+};
+static_assert(sizeof(Q4Activation) == 36);
+
+__device__ __forceinline__ void pack_activation(void* packed, int i, float x) {
+    float peak = fabsf(x);
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    float sum = warp_sum(x);
+    float scale = kernels::q8_1_finite(kernels::q81_div(peak, 127.f));
+    auto& block = static_cast<Q4Activation*>(packed)[i / 32];
+    block.codes[i % 32] = kernels::q8_1_quant(x, scale, peak);
+    if (!(i % 32)) block.ds = kernels::q8_1_ds(scale, sum);
+}
+
+__global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, void* packed) {
+    int i = blockIdx.x * 128 + threadIdx.x;
+    float g = fminf(gate[i], limit);
+    float u = fminf(fmaxf(up[i], -limit), limit);
+    pack_activation(packed, i, g / (1.f + expf(-g)) * u);
+}
+
+__global__ void q4_gate_pack(const float* att, const float* gate, void* packed) {
+    int i = blockIdx.x * 128 + threadIdx.x;
+    pack_activation(packed, i, att[i] * sigmoid(gate[i / 256 * 512 + i % 256]));
+}
+
+__global__ void q4_norm_pack(const float* out, const float* z, const float* norm, float eps, void* packed) {
+    __shared__ float part[4];
+    int i = blockIdx.x * 128 + threadIdx.x;
+    float x = out[i];
+    float ss = block_sum(x * x, part);
+    pack_activation(packed, i, x / sqrtf(ss / 128.f + eps) * norm[threadIdx.x] * sigmoid(z[i]));
+}
+
 // One block owns a complete 128-channel Q/K/V head. Normalize Q and K
 // immediately after convolution. The last block prepares the independent gates.
 template<int Rows>
@@ -5494,10 +5539,18 @@ __global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* 
 }
 } // namespace
 
+void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {
+    q4_swiglu_pack<<<count / 128, 128, 0, cs(stream)>>>(gate, up, limit, packed);
+}
+
+void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream) {
+    q4_gate_pack<<<count / 128, 128, 0, cs(stream)>>>(att, gate, packed);
+}
+
 void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
                       float* alpha, float* beta, const float* dt, const float* a, float* state,
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap) {
+                      float* conv_snap, float* state_snap, void* packed) {
     auto st = cs(stream);
     auto launch = [&]<int Rows>() {
         q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps, conv_snap);
@@ -5505,7 +5558,8 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
     };
     if (rows == 2) launch.template operator()<2>();
     else launch.template operator()<1>();
-    gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
+    if (packed) q4_norm_pack<<<rows * 32, 128, 0, st>>>(out, z, norm, eps, packed);
+    else gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
 }
 #endif
 

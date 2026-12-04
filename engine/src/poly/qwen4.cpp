@@ -12,6 +12,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #endif
@@ -477,6 +478,12 @@ void Qwen4::metal_prepare_tokens(const int32_t* tokens, int n) {
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// Match Strata's resident-only dependent launches. The native dispatcher
+// checks the GPU, driver, graph edges and STRATA_DF_PDL before opting in.
+bool Qwen4::whole_pdl() const {
+    return pass_replay_ && !bell_ && all_cached() && kernels::pdl_supported();
+}
+
 // Piggyback on run's existing input-buffer wait. Always read the actual
 // recurrent state, including after a rejected draft or a conversation swap.
 void Qwen4::begin_eval() {
@@ -489,7 +496,7 @@ void Qwen4::begin_eval() {
 #endif
 
 // The saved device history stays authoritative across resets and parked requests.
-float* Qwen4::prepare_ple(int n, float* ids) {
+float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     float prev[2] = {248044, 248044};
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (staged_) {
@@ -502,15 +509,17 @@ float* Qwen4::prepare_ple(int n, float* ids) {
         if (pos_) ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
         ck(cudaStreamSynchronize(cs(st_)), "PLE history");
     }
-    host_.resize(size_t(n) * (E + 2));
-    float* tail = host_.data() + size_t(n) * E;
+    if (!staging) host_.resize(size_t(n) * (E + 2));
+    float* rows = staging ? staging : host_.data();
+    float* tail = rows + size_t(n) * E;
     for (int i = 0; i < n; ++i) {
-        gather_row(tok_[i], prev, host_.data() + i * E);
+        gather_row(tok_[i], prev, rows + i * E);
         tail[2 * i] = prev[0] = prev[1];
         tail[2 * i + 1] = prev[1] = float(tok_[i]);
     }
-    ck(cudaMemcpyAsync(emb_, host_.data(), size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
-       "PLE rows");
+    if (!staging)
+        ck(cudaMemcpyAsync(emb_, rows, size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+           "PLE rows");
     return tail;
 }
 
@@ -527,9 +536,17 @@ bool Qwen4::prepare_dynamic_pass(int n) {
     // A pair must snapshot the first history before advancing to the second.
     // Stage both on device so replay never captures a host buffer address.
     float* ids = state_ + Qwen35::recurrent_floats() + 9 * H;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // begin_eval already waited for the previous read of this pinned pair.
+    // One launch copies both arrays without staging pageable host transfers.
+    float* rows = history_ + 2;
+    float* tail = prepare_ple(n, ids, rows);
+    copy2(rows, emb_, n * E, tail, pair ? staged_ids_ : ids, 2 * n, st_);
+#else
     float* tail = prepare_ple(n, ids);
     ck(cudaMemcpyAsync(pair ? staged_ids_ : ids, tail, 2 * n * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
        "PLE token IDs");
+#endif
     return true;
 }
 
@@ -624,11 +641,12 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         if (b.gdn && n <= 2 && !rows_of_ && snap_bits_ <= 1) {
             lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
             lin_pair(b.alpha, b.beta, xn_, alpha_, beta_, n, xq_);
+            void* packed = fuse_quant_ && b.wo.type == q8 ? q8_ : nullptr;
             qwen4_gdn_decode(proj_, b.past, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s,
                              z_, fp(b.o_norm), gated_, n, rms_eps_, st_,
                              snap_bits_ ? snap_at_ + (b.past - state_) : nullptr,
-                             snap_bits_ ? snap_at_ + (b.s - state_) : nullptr);
-            lin(b.wo, gated_, ao_, n);
+                             snap_bits_ ? snap_at_ + (b.s - state_) : nullptr, packed);
+            lin(b.wo, gated_, ao_, n, packed);
         } else
 #endif
         if (b.gdn)
@@ -846,7 +864,7 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    history_ = static_cast<float*>(hmalloc(2 * sizeof(float), "Qwen4 token history"));
+    history_ = static_cast<float*>(hmalloc((2 + 2 * (E + 2)) * sizeof(float), "Qwen4 history and PLE pair"));
     // One cell per page maps Strata's reader directly onto Poly's [cell,head,dim]
     // buffers. Reuse score_ for split attention, including after cache resizing.
     const auto shape = kernels::qsa_real_shapes();
@@ -1014,7 +1032,12 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, Q4Op::ScoreKeys, m, pos + at, stride});
         q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, Q4Op::SumValues, m, pos + at, stride});
     }
-#if defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (fuse_quant_ && n <= 2 && b.wo.type == q8) {
+        qwen4_gate_q8(att_, qg_ + 256, q8_, n * 4096, st_);
+        return lin(b.wo, att_, ao_, n, q8_);
+    }
+#elif defined(STRATA_GPU_METAL)
     if (!split)
 #endif
         mul_sigmoid(att_, qg_ + 256, 256, n * 16, 512, false, st_);
