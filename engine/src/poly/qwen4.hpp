@@ -103,6 +103,9 @@ class Qwen4 final : public Qwen35 {
     bool mix(const Mix&, float*, int, float*, const float* add = nullptr);
     void gather_row(int32_t, const float*, float*);
     bool replay_head(int il, int n) const override;
+    int head_key(int il, int n) const override;
+    int sparse_batch_ = 0;
+    int *pages_ = nullptr, *cells_ = nullptr, *steps_ = nullptr;
     bool cuda_attention_ = false, cuda_mix_ = false, expand_mix_ = false;
     bool prepared_ = false;
     void ple(int);

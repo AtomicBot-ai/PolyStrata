@@ -111,6 +111,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         name = "q4_select";
         break;
     case Q4Op::PartialValues:
+        if (a.p[3] && a.stride == 64)
+            return q4_dispatch(stream, groups / 8, a, "q4_sparse_group", 256);
         name = "q4_partial";
         break;
     case Q4Op::MergeValues:
@@ -126,6 +128,9 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 namespace strata::poly {
 void q4_run(void* stream, unsigned groups, Q4Args a);
 #if !defined(STRATA_USE_HIP)
+void q4_pages(void* stream, int* pages, int n);
+void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
+              int* ids, int* steps);
 struct Q4PairPlan {
     unsigned long long ptr[16];
     int count, start[17], dst[16], token[16];

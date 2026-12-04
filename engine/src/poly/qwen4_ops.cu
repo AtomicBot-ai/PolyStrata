@@ -51,3 +51,89 @@ void q4_plan_pair(void* stream, Q4PairPlan* plan, const void* const* slots, cons
 }
 } // namespace strata::poly
 #endif
+
+#if !defined(STRATA_USE_HIP)
+#include <cub/block/block_scan.cuh>
+namespace strata::poly {
+static __global__ void identity_pages(int* pages, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) pages[i] = i;
+}
+
+void q4_pages(void* stream, int* pages, int n) {
+    identity_pages<<<(n + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(pages, n);
+}
+
+// Preserve Poly's exact pool rule: 512 complete groups of four, ties in
+// chronological order, then the current causal group (one to four cells).
+// Strata's attention consumes ascending cell IDs and the live count per row.
+static __global__ void compact_cells(const float* scores, int stride, const long long* live, int pos,
+                                     int* ids, int* steps) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ int hist[256], digit, remaining;
+    int i = threadIdx.x, row = blockIdx.x;
+    int last = (live ? int(*live) : pos) + row, count = last / 4;
+    scores += size_t(row) * stride;
+    ids += row * 2052;
+    steps += row * 4;
+    int full = min(count, 512), tail = last % 4 + 1;
+    if (!i) {
+        steps[0] = last;
+        steps[1] = last + 1;
+        steps[2] = (last + 1) / 4;
+        steps[3] = full * 4 + tail;
+    }
+    if (i < tail) ids[full * 4 + i] = count * 4 + i;
+    if (count <= 512) {
+        for (int j = i; j < count * 4; j += 256) ids[j] = j;
+        return;
+    }
+    unsigned prefix = 0, mask = 0;
+    int need = 512;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[i] = 0;
+        __syncthreads();
+        for (int j = i; j < count; j += 256) {
+            unsigned k = __float_as_uint(scores[j]);
+            if ((k & mask) == prefix) atomicAdd(hist + ((k >> shift) & 255), 1);
+        }
+        __syncthreads();
+        int n = hist[255 - i], above;
+        Scan(temp).ExclusiveSum(n, above);
+        if (above < need && need <= above + n) {
+            digit = 255 - i;
+            remaining = need - above;
+        }
+        __syncthreads();
+        prefix |= unsigned(digit) << shift;
+        mask |= 255u << shift;
+        need = remaining;
+        __syncthreads();
+    }
+    int lo = int((long long)count * i / 256), hi = int((long long)count * (i + 1) / 256);
+    int equal = 0, greater = 0, before, offset;
+    for (int j = lo; j < hi; ++j) {
+        unsigned k = __float_as_uint(scores[j]);
+        equal += k == prefix;
+        greater += k > prefix;
+    }
+    Scan(temp).ExclusiveSum(equal, before);
+    __syncthreads();
+    int take = min(equal, max(0, need - before));
+    Scan(temp).ExclusiveSum(greater + take, offset);
+    for (int j = lo; j < hi; ++j) {
+        unsigned k = __float_as_uint(scores[j]);
+        if (k > prefix || (k == prefix && take > 0)) {
+            if (k == prefix) --take;
+            reinterpret_cast<int4*>(ids)[offset++] = make_int4(4*j, 4*j+1, 4*j+2, 4*j+3);
+        }
+    }
+}
+
+void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
+              int* ids, int* steps) {
+    compact_cells<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(scores, stride, live, pos, ids, steps);
+}
+} // namespace strata::poly
+#endif

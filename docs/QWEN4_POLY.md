@@ -41,6 +41,51 @@ recurrent state and scratch space. The port uses FP16 attention KV. On Metal, Po
 layers. It still computes the position-dependent PLE lookup and attention for each request.
 Use `--no-graphs` to disable replay or `--no-metal-optimize` to disable the specialized path.
 
+### Automatic prompt batches and long context
+
+The Qwen4 CLI defaults to `--prompt-batch auto` on CUDA and Metal. A numeric
+value keeps the fixed batch path. Remove any numeric override in a saved
+launch configuration to use auto.
+
+At load, Poly estimates the space for the actual expert tensors, KV growth
+through the configured context, staging, reserve and candidate scratch layouts.
+It prefers keeping all experts on the GPU. For a partial fit it budgets one
+eighth of the remaining space for prompt scratch, with a 64-row fallback.
+The ceiling is 2048 rows. The estimate cannot guarantee residency.
+
+Before each text read, Poly limits the span by unread tokens and projected KV
+growth in the current memory budget. If the next page already needs eviction,
+the usual cache manager handles the read. The allocated scratch ceiling stays
+fixed until reload. This differs from Strata's temporary expert-slot loans.
+Set `STRATA_POLY_QWEN4_TRACE=1` to see the span and batch limit. Checkpoints,
+the Metal attention boundary and the final logits token can split calls further.
+
+On Metal the optimized sparse path shares KV reads across query heads. On CUDA
+the compatible FP16 path feeds selected cells from Poly's KV cache into Strata's
+attention kernel. Poly still owns the cache and its growth.
+
+#### Single requests with AD-IQ3_S and embedded MTP
+
+Both machines chose 2048 and loaded all 10496 experts. Each read the same
+token IDs, first 2048 then 32768, with no reused prefix or warm-up request.
+Context limit 33792, FP16 KV, window 2, lookup off, 128 greedy output tokens.
+TTFT includes the first token and excludes model load. Decode measures the
+remaining 127 token intervals. Outputs differed between backends.
+
+| Machine | Input | Prefill tok/s | TTFT s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 5090 Laptop, 24 GiB | 2048 | 1943 | 1.056 | 172.16 |
+| RTX 5090 Laptop, 24 GiB | 32768 | 2784 | 11.780 | 187.62 |
+| M4 Max, 48 GiB | 2048 | 740 | 2.766 | 74.05 |
+| M4 Max, 48 GiB | 32768 | 835 | 39.256 | 80.69 |
+
+CUDA used RAM PLE, a 512 MiB reserve, Q80_ROWS1=1, EXP_MODE=8 and the
+Qwen4 CUDA switches GRAPHS, ATTN, GROUP and MTP enabled with MIX=bf16.
+Metal used mmap PLE and `--qwen4-metal-fast`. These runs do not isolate the
+effect of batch size or check eviction. In the earlier MSI Strata comparison
+with context limit 9216, the log reported an 8192-token auto chunk despite
+the argument `--prefill auto:256`.
+
 ### MSI CUDA measurements and defaults
 
 See [the MSI results](qwen4-msi.csv) for the RTX 5090 Laptop (24 GiB VRAM,
@@ -56,8 +101,8 @@ MTP still needs explicit selection. Set overrides before starting the engine.
 * `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` enables the original replay experiment below.
 * Add `STRATA_POLY_QWEN4_CUDA_ATTN=1` to replay attention while the query sees
   every completed group. The index kernels read the live position on the GPU
-  and keep building summaries. A window reaching position 2052 falls back to
-  ordinary sparse selection. Host PLE and ring KV attention stay outside replay.
+  and keep building summaries. Compatible CUDA builds continue replay beyond
+  position 2052. Set `STRATA_POLY_QWEN4_CUDA_SPARSE=0` for the old fallback. Host PLE and ring KV attention stay outside replay.
   `--no-graphs` disables both replay switches.
 * `STRATA_POLY_QWEN4_CUDA_MIX=1` uses Strata's fused stream mixer for compatible
   Q8 projections on one or two rows in a q4_lite build. It reads the GGUF blocks
@@ -88,8 +133,7 @@ the layer 1 embedding from the saved token history before launching the layers.
 This lets one CUDA graph run the layers with GPU routing and a paired router
 and shared gate projection. It reads Poly's live expert slots. When some experts
 are on the CPU, Poly can signal the host from the GPU for missing experts.
-Set `STRATA_POLY_BELL=0` to disable this option. At the sparse cutoff (position
-2052), or when a snapshot is needed, Poly uses its layer path. QFUSE lets
+Set `STRATA_POLY_BELL=0` to disable this option. When sparse replay is unavailable or a snapshot is needed, Poly uses its layer path. QFUSE lets
 the stream mixer write the quantized input for the following products directly.
 PASS and QFUSE default off and are ignored with embedded drafting.
 

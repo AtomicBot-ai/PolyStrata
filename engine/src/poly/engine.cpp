@@ -41,6 +41,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -4909,6 +4910,48 @@ void Engine::use_scratch(bool batch) {
     prompt_scratch_ = batch;
 }
 
+// Peak extra bytes while cover() grows KV. Metal keeps the old buffers
+// alive during the copy. CUDA extends existing mappings in place.
+size_t Engine::prompt_kv_growth(int64_t end) const {
+    if (end <= kv_rows_) return 0;
+    const int64_t rows = kv_rows_for(end);
+    size_t more = 0;
+#if defined(STRATA_GPU_METAL)
+    for (const Buf& b : bufs_) {
+        if (!b.per) continue;
+        const size_t want = size_t((rows + b.per - 1) / b.per) * b.bytes;
+        if (want > b.capacity) more += want;
+    }
+#else
+    for (const Kv& k : kv_) {
+        const size_t bytes = size_t((rows + k.per - 1) / k.per) * k.bytes;
+        const size_t want = std::min(k.reserved, up_to(bytes, pool_on_ ? pg_ : grain_));
+        if (want > k.mapped) more += want - k.mapped;
+    }
+#endif
+    return more;
+}
+
+int Engine::prompt_span(int unread) const {
+    if (!adaptive_prompt_ || unread <= 0) return unread;
+    // read() covers the entire span before its first batch. Limit that real
+    // allocation under pressure, keeping layer-major reads when they fit.
+    const size_t room = pool_on_ && pool_claimed_ ? vpool_bytes()
+        : size_t(std::max<int64_t>(0, vram_free_mib() - reserve_mib_)) << 20;
+    const size_t borrowed = (prompt_lent_ ? prompt_bytes_ : 0) + (work_lent_ ? work_bytes_ : 0);
+    int span = unread;
+    while (span > 64 && prompt_kv_growth(pos_ + span) + borrowed > room) {
+        // If even the next KV page requires eviction, let cover() handle it
+        // once for the full span instead of repeatedly moving the same weights.
+        if (prompt_kv_growth(pos_ + 1) + borrowed > room) break;
+        span = span > rows_ ? std::max(rows_, span / 2 / rows_ * rows_) : std::max(64, span / 2);
+    }
+    if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Qwen4 auto unread=%d span=%d batch=%d capacity=%d room_mib=%zu\n",
+                     unread, span, std::min(rows_, span), rows_, room >> 20);
+    return span;
+}
+
 // The sequence's state, the caches and every buffer, once the weights are known.
 void Engine::alloc() {
     // --dump-layers prints one token's stages
@@ -4966,7 +5009,6 @@ void Engine::alloc() {
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
     // (batched()).  The model's layers: the draft block's experts never run a batch at a time.
-    const size_t n = (size_t) rows_;
     bool tiles = false, mixed_tiles = false;
     size_t one_expert = 0;
     for (int il = 0; il < n_layer_; ++il) {
@@ -4983,62 +5025,11 @@ void Engine::alloc() {
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
-    buf_rows_ = rows_;
-    shared_scratch();   // the first pass only counts
-    assign_scratch();
-    const size_t batch_floats = scratch_at_;
-    // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
-    // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
-    // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
     const int most_step = (opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
-    // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
-    // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
-    // layout left in place (which kept graph replay off for every later step).
-#ifdef STRATA_VMM_NO_PROMPT_LEND
-    const bool lends = false;
-#else
-    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
-#endif
-    two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
-                   std::max(opt_.window, most_step) < kStageRows && lends;
-    if (two_scratch_) {
-        buf_rows_ = kStageRows - 1;
-        scratch_at_ = 0;
-        shared_scratch();   // counts the few tokens' layout
-        assign_scratch();
-        scratch_few_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
-    } else {
-        scratch_ = (float*) dmalloc(batch_floats * sizeof(float), "scratch");
-        scratch_at_ = 0;
-        shared_scratch();
-        assign_scratch();
-    }
-
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
-    xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
-
-    h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
-    at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
-    h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
-    h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
-    // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
-    h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
-    h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
-    if (opt_.defer_rank >= 0) {
-        const size_t def_floats = (size_t) kStageRows * (size_t) n_embd_;
-        for (int p = 0; p < 2; ++p) {
-            h_x_def_[p] = (float*) hmalloc(def_floats * sizeof(float), "pinned memory", bells());
-            h_cpu_def_[p] = (float*) hmalloc(def_floats * sizeof(float), "pinned memory", bells());
-        }
-    }
-    h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
-
-    if (mmq_) {
-        const size_t rr = n * n_used_,
-                     tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
-                            2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) * sizeof(int32_t);
+    const auto products = [&](int width) {
+        const size_t rr = (size_t) width * n_used_;
+        (void) rr;
         // What the products take beside their arguments (Mmq::work(): mmq_own.cu's FP16 and BLAS paths): the
         // experts', whose rows go by ids, and lin()'s, with the quantized matrices upload() kept, the output's only
         // where a step can have kStageRows rows.  Made by the products themselves, it came out of the reserve the
@@ -5070,10 +5061,116 @@ void Engine::alloc() {
                 const int output_work_rows =
                     d.p == output_.p && opt_.all_logits && std::max(opt_.window, most_step) < kStageRows
                         ? min_logit_rows
-                        : rows_;
+                        : width;
                 take(d.type, d.n_out, d.n_in, output_work_rows, false, d.n_out);
             }
 #endif
+        return need;
+    };
+    const auto layout = [&](int width, size_t batch_floats, size_t work) {
+        const size_t rr = (size_t) width * n_used_;
+        return std::array<size_t, 10> {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
+                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
+                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(width, q_max),
+                                batch_floats * sizeof(float), work};
+    };
+    // Price the same layouts we allocate below, before the expert cache claims the
+    // card. Prefer keeping every expert through KV growth. When even the
+    // smallest layout needs streaming, budget at most 1/8 of the remaining
+    // space for prefill so the expert cache still gets most of the card.
+    if (adaptive_prompt_ && rows_ > 64) {
+        size_t free_b, total_b;
+        ck(cudaMemGetInfo(&free_b, &total_b), "prompt budget");
+        const int reserve = opt_.vram_reserve_mib >= 0 ? std::max(256, opt_.vram_reserve_mib)
+                                                       : default_reserve_mib(total_b, true);
+        const size_t keep = (size_t(reserve + (opt_.stage_mib > 0 ? opt_.stage_mib : 128)) << 20)
+                      + prompt_kv_growth(opt_.max_context);
+        const size_t available = free_b > keep ? free_b - keep : 0;
+        size_t experts = 0;
+        for (const Layer& l : layers_)
+            if (l.moe) experts += (l.gu2() + l.d_bytes + kTail) * n_expert_;
+        int hybrid = 0;
+        for (;;) {
+            scratch_at_ = 0;
+            buf_rows_ = rows_;
+            shared_scratch();
+            assign_scratch();
+            size_t bytes = scratch_at_ * sizeof(float);
+            if (tiles) {
+                const auto w = products(rows_);
+                for (size_t b : layout(rows_, 0, w.floats * sizeof(float) + w.halves * 2)) bytes += b;
+            }
+            if (experts + bytes <= available) break;
+            if (!hybrid && bytes <= available / 8) hybrid = rows_;
+            if (rows_ <= 64) {
+                if (hybrid) rows_ = hybrid;
+                read_rows_ = std::max(rows_, (int) most / rows_ * rows_);
+                break;
+            }
+            int smaller = 64;
+            while (smaller * 2 < rows_) smaller *= 2;
+            rows_ = smaller;
+            read_rows_ = std::max(rows_, (int) most / rows_ * rows_);
+        }
+        scratch_at_ = 0;
+    }
+    const size_t n = (size_t) rows_;
+    buf_rows_ = rows_;
+    shared_scratch();   // the first pass only counts
+    assign_scratch();
+    const size_t batch_floats = scratch_at_;
+    // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
+    // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
+    // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
+    // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
+    // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
+    // layout left in place (which kept graph replay off for every later step).
+#ifdef STRATA_VMM_NO_PROMPT_LEND
+    const bool lends = false;
+#else
+    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
+#endif
+    two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
+                   std::max(opt_.window, most_step) < kStageRows && lends;
+    if (two_scratch_) {
+        buf_rows_ = kStageRows - 1;
+        scratch_at_ = 0;
+        shared_scratch();   // counts the few tokens' layout
+        assign_scratch();
+        scratch_few_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
+    } else {
+        scratch_ = (float*) dmalloc(batch_floats * sizeof(float), "scratch");
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+    }
+
+    xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
+    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+
+    h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
+    const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
+    at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
+    h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
+    h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
+    // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
+    h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
+    h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
+    if (opt_.defer_rank >= 0) {
+        const size_t def_floats = (size_t) kStageRows * (size_t) n_embd_;
+        for (int p = 0; p < 2; ++p) {
+            h_x_def_[p] = (float*) hmalloc(def_floats * sizeof(float), "pinned memory", bells());
+            h_cpu_def_[p] = (float*) hmalloc(def_floats * sizeof(float), "pinned memory", bells());
+        }
+    }
+    h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
+
+    if (mmq_) {
+        const size_t rr = n * n_used_,
+                     tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
+                            2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) * sizeof(int32_t);
+        const auto need = products(rows_);
         const size_t floats_bytes = (need.floats * sizeof(float) + 255) / 256 * 256,
                      work = floats_bytes + (need.halves * 2 + 255) / 256 * 256;
         // The buffers only a call of kStageRows rows or more uses (moe_rows(), lin_raw()'s products), side by side:
@@ -5084,11 +5181,7 @@ void Engine::alloc() {
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = lends;
-        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
-                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
-                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
-                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
+        const auto sizes = layout(rows_, two_scratch_ ? batch_floats : 0, prompt_lends_ ? 0 : work);
         size_t at[10], total = 0;
         for (int i = 0; i < 10; ++i) {
             at[i] = total;
@@ -10778,7 +10871,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its row 0
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
+        int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
+        if (prompt_boundary_ > pos_ + at && prompt_boundary_ < pos_ + at + m)
+            m = int(prompt_boundary_ - pos_ - at);
         const bool ends = k < n_marks && at + m == marks[k].at;
         calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at});
         at += m;
@@ -11490,7 +11585,7 @@ void Engine::replay_resident_draft(const std::function<void()>& work, int rows) 
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
     copy2(h_at_, at_, 2 * sizeof(long long) / sizeof(float), nullptr, nullptr, 0, st_);
-    void*& graph = passes_[{0, room_key(rows), rows}];
+    void*& graph = passes_[{0, head_key(n_layer_, rows), rows}];
     if (!graph) {
         graph = record(work);
         if (std::getenv("STRATA_POLY_QWEN4_TRACE"))

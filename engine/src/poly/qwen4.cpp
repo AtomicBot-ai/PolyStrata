@@ -13,6 +13,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #endif
 #include <cstring>
 #include <cstdlib>
@@ -35,10 +36,15 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("Qwen4 supports one sequence, one GPU and the embedded draft only");
     if (opt_.qwen4_mtp && (!opt_.draft || opt_.window == 1))
         throw std::runtime_error("--qwen4-mtp needs drafting and a two-token window");
+#if !defined(STRATA_USE_HIP)
+    adaptive_prompt_ = opt_.auto_prompt && !opt_.dump;
+    if (adaptive_prompt_) opt_.prompt_batch = 2048;
+#endif
     opt_.draft = opt_.qwen4_mtp;
     opt_.window = opt_.draft ? 2 : 1;
     opt_.draft_vocab = 0;
 #if defined(STRATA_GPU_METAL)
+    if (adaptive_prompt_ && opt_.metal_optimize) prompt_boundary_ = 2052;
     trace_draft_ = std::getenv("STRATA_POLY_QWEN4_TRACE") != nullptr;
     const char* pieces = std::getenv("STRATA_POLY_QWEN4_METAL_PIECES");
     metal_piecewise_ = opt_.qwen4_metal_fast || (opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0);
@@ -50,7 +56,7 @@ void Qwen4::load_geometry() {
 #elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
 #else
-    // PLE reads host history. Sparse selection takes the position by value.
+    // PLE reads host history.
     // Select by the actual mixer format, including renamed AtomicChat files.
     // Keep the measured replay path with IQ2 unless explicitly disabled.
     const auto* down = gg_->find("blk.0.hc_attn_down.weight");
@@ -473,7 +479,7 @@ bool Qwen4::prepare_dynamic_pass(int n) {
     // Only capture a pair with its normal first-row checkpoint. Its address
     // and mask must be invariant for every replay of this two-row graph.
     const bool pair = n == 2 && staged_ids_ && snap_bits_ == 1 && snap_at_ == snap_;
-    if (!pass_replay_ || (!pair && (n != 1 || snap_bits_)) || prefetch_k_ > 0 || kv_ring() || pos_ + n > 2052 ||
+    if (!pass_replay_ || (!pair && (n != 1 || snap_bits_)) || prefetch_k_ > 0 || kv_ring() || (!sparse_batch_ && pos_ + n > 2052) ||
         (!all_cached() && !bell_))
         return false;
     for (int il = 0; il < n_layer_; ++il)
@@ -647,7 +653,7 @@ bool Qwen4::joined_draft(const int32_t* tokens) {
     // pair that straddles the dense/sparse boundary on the ordinary path.
     if (!draft_card_picks() || pos_ == 2051) return false;
 #else
-    if (!pair_plan_enabled() || pos_ + 2 > 2052) return false;
+    if (!pair_plan_enabled() || (!sparse_batch_ && pos_ + 2 > 2052)) return false;
 #endif
     if (buf_rows_ < 2 || !resident_draft()) return false;
 #if defined(STRATA_GPU_METAL)
@@ -668,8 +674,8 @@ bool Qwen4::resident_draft() {
 #if defined(STRATA_GPU_METAL)
     if (!d_slots_ || card_rows() < n_used_) return false;
 #else
-    // CUDA records the dense attention path with a device position.
-    if (pos_ >= 2052) return false;
+    // Past the dense cutoff, replay needs the position-aware sparse path.
+    if (!sparse_batch_ && pos_ >= 2052) return false;
 #endif
     const bool resident = draft_slots_ && all_cached() && l.slot.size() == size_t(n_expert_) && !kv_ring() &&
                           !opt_.dump && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
@@ -759,6 +765,25 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 
 void Qwen4::alloc_caches() {
     Qwen35::alloc_caches();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // One cell per page maps Strata's reader directly onto Poly's [cell,head,dim]
+    // buffers. Reuse score_ for split attention, including after cache resizing.
+    const auto shape = kernels::qsa_real_shapes();
+    const char* sparse = std::getenv("STRATA_POLY_QWEN4_CUDA_SPARSE");
+    if (cuda_attention_ && (!sparse || std::strcmp(sparse, "0")) && opt_.max_context > 2052 &&
+        !kv_ring() && !codes_read() && shape.n_head == 16 && shape.n_head_kv == 2 && shape.head_dim == 256) {
+        const size_t capacity = size_t(chunk_) * 16 * opt_.max_context;
+        const size_t rows = capacity / kernels::qsa_decode_attn_scratch_floats(2052, shape);
+        if (rows >= 2) {
+            sparse_batch_ = int(std::min<size_t>(rows, 64));
+            pages_ = static_cast<int*>(dmalloc(opt_.max_context * sizeof(int), "Qwen4 KV page indices"));
+            cells_ = static_cast<int*>(dmalloc(sparse_batch_ * 2052 * sizeof(int), "Qwen4 selected cells"));
+            steps_ = static_cast<int*>(dmalloc(sparse_batch_ * 4 * sizeof(int), "Qwen4 sparse positions"));
+            q4_pages(st_, pages_, int(opt_.max_context));
+            std::fprintf(stderr, "Qwen4 CUDA sparse attention: live positions, %d scratch rows\n", sparse_batch_);
+        }
+    }
+#endif
     if (draft_card_picks()) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         const char* group = std::getenv("STRATA_POLY_QWEN4_CUDA_GROUP");
@@ -810,9 +835,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
 }
 
 bool Qwen4::replay_head(int il, int n) const {
-    // Before the first discarded pool, Qwen35 attention already reads the
-    // position from the device. Keep the index current for later sparse queries.
-    return layers_[il].fixed || (cuda_attention_ && !blocks_[il].gdn && kv_ring() == 0 && pos_ + n <= 2052);
+    return layers_[il].fixed || (cuda_attention_ && !blocks_[il].gdn && kv_ring() == 0 &&
+                                 (sparse_batch_ || pos_ + n <= 2052));
+}
+
+int Qwen4::head_key(int il, int n) const {
+    // Dense and sparse graphs share a power-of-two room at the cutoff.
+    // Separate them for layer, whole-window and draft replay, also on rewind.
+    return Qwen35::head_key(il, n) + int(sparse_batch_ && !blocks_[il].gdn && pos_ + n > 2052);
 }
 
 void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
@@ -828,17 +858,19 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                {{idx.rows, fp(idx.kn), nullptr, nullptr, nullptr, position}, Q4Op::PoolIndex, n, pos, 0, theta_scale_});
     // Accepted rows and prompt rows only populate the next draft's caches.
     if (store_only) return attn_store(b, pos, n);
-    const int stride = pos + n, pools = (stride + 3) / 4;
+    const int stride = pos + n, pools = ((position && sparse_batch_ ? room(n) : stride) + 3) / 4;
     const bool sparse = stride > 2052;
 #if defined(STRATA_GPU_METAL)
     // Reuse the score matrix for partial softmax rows. Short contexts use
     // contiguous ranges. Long contexts also need the 512 selected pool IDs.
     const auto tiles_at = [](int position) { return std::min(64, position / 32 + 1); };
     const int tiles = tiles_at(stride - 1);
-    const size_t parts = size_t(n) * 16 * tiles * 258;
+    const size_t parts = size_t(16) * tiles * 258;
     const size_t capacity = size_t(chunk_) * 16 * opt_.max_context;
-    const bool split = opt_.metal_optimize && n <= 2 && parts + (sparse ? size_t(n) * 512 : 0) <= capacity;
-    float* ids = split && sparse ? score_ + parts : nullptr;
+    // Tile sparse prefill into the existing scratch space. A large batch
+    // spanning the cutoff still uses the general causal mask.
+    const int fit = int(std::min<size_t>(n, capacity / (parts + (sparse ? 512 : 0))));
+    const bool split = opt_.metal_optimize && fit > 0 && (n <= 2 || (sparse && pos >= 2052));
     if (!sparse && !split)
 #else
     if (!sparse)
@@ -846,31 +878,52 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
         return attn(b, il, pos, n);
     if (sparse) {
         lin(idx.q, xn_, norm_, n, xq_);
-        head_norm_rope(norm_, 128, fp(idx.qn), gate_, 128, 4, 64, theta_scale_, pos, n, rms_eps_, st_);
-        q4_run(st_, n * pools, {{gate_, idx.rows, selection_}, Q4Op::ScorePools, n, pos, pools});
+        head_norm_rope(norm_, 128, fp(idx.qn), gate_, 128, 4, 64, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, position ? at_ + 1 : nullptr);
+        q4_run(st_, n * pools, {{gate_, idx.rows, selection_, nullptr, nullptr, position}, Q4Op::ScorePools, n, pos, pools});
 #if defined(STRATA_GPU_METAL)
-        if (ids)
-            q4_run(st_, n, {{selection_, ids}, Q4Op::CompactPools, n, pos, pools});
-        else
+        if (!split)
+#else
+        if (!sparse_batch_)
 #endif
             q4_run(st_, n, {{selection_}, Q4Op::SelectPools, n, pos, pools});
     }
     lin(b.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 512, fp(b.q_norm), q_, 256, 16, 64, theta_scale_, pos, n, rms_eps_, st_);
+    head_norm_rope(qg_, 512, fp(b.q_norm), q_, 256, 16, 64, theta_scale_, pos, n, rms_eps_, st_,
+                   nullptr, nullptr, 1, position ? at_ + 1 : nullptr);
     attn_store(b, pos, n);
-    int batch = chunk_;
+    int batch = sparse_batch_ ? sparse_batch_ : chunk_;
 #if defined(STRATA_GPU_METAL)
     // At a tile or sparsity boundary, each verification row must use the
     // same reduction order it would have used as a single accepted token.
+    if (split) batch = fit;
     if (split && (tiles_at(pos) != tiles || (pos < 2052 && sparse)))
         batch = 1;
 #endif
     for (int at = 0; at < n; at += batch) {
         int m = std::min(n - at, batch);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (sparse_batch_) {
+            auto shape = kernels::qsa_real_shapes();
+            shape.page_size = 1;
+            kernels::QsaAttnPools kv{};
+            kv.k_pool = reinterpret_cast<const uint16_t*>(b.keys);
+            kv.v_pool = reinterpret_cast<const uint16_t*>(b.vals);
+            kv.page_table = pages_;
+            // Recorded calls have at most two rows, so the live base needs no tile offset.
+            q4_cells(st_, selection_ + size_t(at) * pools, pools, position ? at_ : nullptr,
+                     pos + at, m, cells_, steps_);
+            kernels::qsa_decode_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
+                                          score_, att_ + at * 4096, m, st_);
+            continue;
+        }
+#endif
 #if defined(STRATA_GPU_METAL)
         if (split) {
             const int count = tiles_at(pos + at);
-            float* selected = pos + at >= 2052 ? ids + at * 512 : nullptr;
+            float* selected = pos + at >= 2052 ? score_ + parts * m : nullptr;
+            if (selected)
+                q4_run(st_, m, {{selection_ + size_t(at) * pools, selected}, Q4Op::CompactPools, m, pos + at, pools});
             q4_run(st_, m * 16 * count,
                    {{q_ + at * 4096, b.keys, b.vals, selected, score_}, Q4Op::PartialValues, m, pos + at, count});
             q4_run(st_, m * 16, {{score_, att_ + at * 4096}, Q4Op::MergeValues, m, 0, count});

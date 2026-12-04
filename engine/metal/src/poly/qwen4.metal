@@ -35,7 +35,7 @@ ENTRY {
 #ifndef __METAL_VERSION__
     unsigned i = threadIdx.x, b = blockIdx.x;
     // CUDA graph replay supplies the live window position for index updates.
-    if ((a.op == 6 || a.op == 7) && a.v)
+    if ((a.op == 6 || a.op == 7 || a.op == 8) && a.v)
         a.pos = int(*reinterpret_cast<const long long*>(a.v));
 #endif
     LOCAL float tmp[256];
@@ -357,6 +357,56 @@ kernel void q4_partial(constant Q4Args& a [[buffer(0)]], uint i [[thread_positio
     if (!i) {
         out[256] = mx;
         out[257] = denom;
+    }
+}
+
+// Like Strata's qsa_attn, share each KV read across its eight query heads.
+// Keep Poly's chronological cell order and partial layout for q4_merge.
+kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                            uint b [[threadgroup_position_in_grid]]) {
+    uint tile = b % 64, kv = b / 64, row = kv / 2, pos = a.pos + row;
+    uint n = 32 + (tile == 63 ? pos % 4 + 1 : 0), lane = i % 32, sg = i / 32;
+    device const uint* ids = (device const uint*)a.w + row * 512 + tile * 8;
+    device const half* key = (device const half*)a.y + (kv % 2) * 256;
+    device const half* val = (device const half*)a.z + (kv % 2) * 256;
+    threadgroup uint cell[36];
+    threadgroup float score[8][36], peak[8], denom[8];
+    if (i < n) cell[i] = i < 32 ? ids[i / 4] * 4 + i % 4 : pos / 4 * 4 + i - 32;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = sg; j < n; j += 8) {
+        float dot[8] = {};
+        for (uint k = lane; k < 256; k += 32) {
+            float x = float(key[cell[j] * 512 + k]);
+            for (uint h = 0; h < 8; ++h)
+                dot[h] += a.x[(kv * 8 + h) * 256 + k] * x;
+        }
+        for (uint h = 0; h < 8; ++h) {
+            float d = simd_sum(dot[h]);
+            if (!lane) score[h][j] = d / 16.f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = score[sg][lane];
+    if (lane + 32 < n) mx = max(mx, score[sg][lane + 32]);
+    mx = simd_max(mx);
+    for (uint j = lane; j < n; j += 32) score[sg][j] = exp(score[sg][j] - mx);
+    if (!lane) peak[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 8) {
+        float d = 0;
+        for (uint j = 0; j < n; ++j) d += score[i][j];
+        denom[i] = d;
+    }
+    float sum[8] = {};
+    for (uint j = 0; j < n; ++j) {
+        float v = float(val[cell[j] * 512 + i]);
+        for (uint h = 0; h < 8; ++h) sum[h] += score[h][j] * v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < 8; ++h) {
+        device float* out = a.u + ((kv * 8 + h) * 64 + tile) * 258;
+        out[i] = sum[h];
+        if (!i) { out[256] = peak[h]; out[257] = denom[h]; }
     }
 }
 

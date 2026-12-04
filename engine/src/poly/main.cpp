@@ -679,7 +679,7 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                                     text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            const int64_t m = last ? 1 : text ? engine.prompt_span((int) room) : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
             if (text && !last) {
                 kept.inside(i, m, due);
@@ -2341,7 +2341,7 @@ void usage() {
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
                  "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
                  "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
-                 "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
+                 "  --prompt-batch N|auto  default auto sizes Qwen4 batches on CUDA/Metal (otherwise 1024)\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
                  "                         than a layer's experts take); with less, more of them are copied after the\n"
@@ -2481,6 +2481,7 @@ int main(int argc, char** argv) {
     }
 #endif
     Options o;
+    o.auto_prompt = true;
     CacheFlags cache;
     Sampling s;
     bool want_serve = false;
@@ -2587,7 +2588,11 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
+        else if (a == "--prompt-batch") {
+            const std::string v = val();
+            o.auto_prompt = v == "auto";
+            o.prompt_batch = o.auto_prompt ? 1024 : std::atoi(v.c_str());
+        }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
