@@ -1,0 +1,254 @@
+name: Atomic engine archives
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/atomic-engines.yml'
+      - '.github/scripts/*atomic*'
+      - 'engine/**'
+      - 'tools/packaging/**'
+      - 'terminal/tools/vision/**'
+      - 'terminal/data/**'
+      - 'terminal/strata_control/**'
+  push:
+    tags: ['atomic-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atomic-engines-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        shell: bash
+        run: |
+          version=$(python3 tools/packaging/atomic_release.py version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_PROTECTED" == true ]]
+            [[ "$GITHUB_REF_NAME" =~ ^atomic-v${version//./\\.}-r[1-9][0-9]*$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+      - run: python3 tools/packaging/test_atomic_release.py
+
+  metal:
+    needs: source
+    runs-on: macos-26
+    env:
+      STRATA_PACKAGE_POLY: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build native engines and bundled Metal sources
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          curl -fsSL --retry 3 https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip -o "$RUNNER_TEMP/metal.zip"
+          echo "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4  $RUNNER_TEMP/metal.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/metal.zip" -d "$RUNNER_TEMP/mcpp"
+          command -v ninja || brew install ninja
+          METAL_CPP_DIR="$RUNNER_TEMP/mcpp/metal-cpp" bash tools/packaging/mac/build_engine.sh --version "$VERSION" --build-id "$GITHUB_SHA" --jobs 3
+          python3 tools/packaging/atomic_release.py pack "pkg-mac-work/pkg-mac/$VERSION-macos-arm64-metal" macos-arm64-metal dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-macos-arm64-metal
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  windows:
+    needs: source
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cuda12, cuda: '12.9.1', poly: '0' }
+          - { variant: cuda13, cuda: '13.0.2', poly: '1' }
+    env:
+      STRATA_PACKAGE_POLY: ${{ matrix.poly }}
+      BUILD_JOBS: '2'
+      VERSION: ${{ needs.source.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: Jimver/cuda-toolkit@6008063726ffe3309d1b22e413d9e88fed91a2f2 # v0.2.29
+        with:
+          cuda: ${{ matrix.cuda }}
+          use-github-cache: 'false'
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","nvrtc","nvrtc_dev","cccl"]'
+      - name: Build with the native VS 2022 toolchain
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          python tools\packaging\build_cuda_windows.py %VARIANT% || exit /b 1
+          python tools\packaging\atomic_release.py pack "out-engine-win-%VARIANT%\%VERSION%-windows-x86_64-cuda-%VARIANT%" windows-x86_64-%VARIANT% dist %GITHUB_SHA%
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-windows-x86_64-${{ matrix.variant }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    needs: source
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cuda12, cuda: '12.9.1', poly: '0' }
+          - { variant: cuda13, cuda: '13.0.2', poly: '1' }
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu22.04
+    env:
+      STRATA_PACKAGE_POLY: ${{ matrix.poly }}
+      BUILD_JOBS: '2'
+      VERSION: ${{ needs.source.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Build tools for the glibc 2.35 baseline
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3-pip ninja-build
+          python3 -m pip install 'cmake==3.31.6'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the release archive
+        run: |
+          sh tools/packaging/build_cuda_linux.sh
+          python3 tools/packaging/atomic_release.py pack "out-engine-$VARIANT/$VERSION-linux-x86_64-cuda-$VARIANT" "linux-x86_64-$VARIANT" dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: final-linux-x86_64-${{ matrix.variant }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  sign:
+    needs: [source, metal, windows, linux]
+    if: github.event_name == 'push' && github.repository == 'AtomicBot-ai/PolyStrata'
+    environment: codesign
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, target: macos-arm64-metal }
+          - { os: windows-2022, target: windows-x86_64-cuda12 }
+          - { os: windows-2022, target: windows-x86_64-cuda13 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: build-${{ matrix.target }}
+          path: incoming
+      - name: Extract and validate the unsigned input
+        shell: bash
+        run: |
+          python3 -c 'from pathlib import Path; import shutil; archive, = [p for p in Path("incoming").iterdir() if p.suffix != ".json"]; shutil.unpack_archive(archive, "component")'
+          python3 tools/packaging/atomic_release.py verify component "$TARGET"
+      - name: Sign with Atomic Developer ID
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/sign-atomic-macos.sh component
+      - name: Authenticate to Key Vault
+        if: runner.os == 'Windows'
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Authenticode-sign the project binaries
+        if: runner.os == 'Windows'
+        env:
+          AZURE_KEY_VAULT: ${{ vars.AZURE_KEY_VAULT }}
+          AZURE_CODESIGN_CERT: ${{ vars.AZURE_CODESIGN_CERT }}
+        run: ./.github/scripts/sign-atomic-windows.ps1 component
+      - name: Rehash signed files and pack for distribution
+        shell: bash
+        run: |
+          python3 tools/packaging/atomic_release.py refresh component
+          python3 tools/packaging/atomic_release.py pack component "$TARGET" dist "$GITHUB_SHA"
+          python3 -c 'from pathlib import Path; import shutil; archive, = [p for p in Path("dist").iterdir() if p.suffix != ".json"]; shutil.unpack_archive(archive, "verify")'
+      - name: Verify the distributed signatures and notarize the Mac executables
+        if: runner.os == 'macOS'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          bash .github/scripts/sign-atomic-macos.sh verify --verify
+          ditto -c -k --keepParent verify "$RUNNER_TEMP/notary.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notary.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout 60m --output-format json > "$RUNNER_TEMP/notary.json"
+          jq -e '.status == "Accepted"' "$RUNNER_TEMP/notary.json"
+      - name: Verify the distributed Authenticode signatures
+        if: runner.os == 'Windows'
+        env:
+          AZURE_KEY_VAULT: ${{ vars.AZURE_KEY_VAULT }}
+          AZURE_CODESIGN_CERT: ${{ vars.AZURE_CODESIGN_CERT }}
+        run: ./.github/scripts/sign-atomic-windows.ps1 verify -VerifyOnly
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: final-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: final-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the complete verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/packaging/atomic_release.py index dist "$GITHUB_REF_NAME" "$GITHUB_SHA"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "PolyStrata engines $GITHUB_REF_NAME" --generate-notes
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/manifest.json dist/SHA256SUMS --clobber
+          gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/assets.json"
+          jq -e --slurpfile assets "$RUNNER_TEMP/assets.json" '
+            (([.artifacts[].filename] + ["SHA256SUMS","manifest.json"]) | sort) == ([$assets[0].assets[].name] | sort)
+            and all(.artifacts[]; . as $a | any($assets[0].assets[]; .name == $a.filename and .digest == ("sha256:" + $a.sha256)))
+          ' dist/manifest.json
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -1,0 +1,144 @@
+"""Pack, verify and index the five native engine archives used by Atomic."""
+import argparse
+import json
+import re
+import shutil
+import struct
+import tempfile
+from pathlib import Path
+
+import binary_deps
+import package_engine as engine
+from build_cuda_windows import project_version
+
+TARGETS = {
+    "macos-arm64-metal", "windows-x86_64-cuda12", "windows-x86_64-cuda13",
+    "linux-x86_64-cuda12", "linux-x86_64-cuda13",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def programs(target):
+    names = ["strata", "strata-vision"]
+    if not target.endswith("cuda12"):
+        names.append("strata-poly")
+    return [name + (".exe" if target.startswith("windows") else "") for name in names]
+
+
+def check_arch(path, platform):
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if platform == "windows-x86_64" and header.startswith(b"MZ"):
+            stream.seek(struct.unpack_from("<I", header, 60)[0])
+            ok = stream.read(6) == b"PE\0\0\x64\x86"
+        elif platform == "macos-arm64":
+            ok = header[:8] == bytes.fromhex("cffaedfe0c000001")
+        else:
+            ok = platform == "linux-x86_64" and header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00"
+    require(ok, f"Wrong executable architecture: {path}")
+
+
+def verify(folder, target):
+    component = engine.ec.read_manifest(folder)
+    engine.ec.verify(component, full=True)
+    require(f"{component.platform}-{component.variant or component.backend}" == target, "Wrong component target")
+    raw = json.loads((folder / engine.ec.MANIFEST).read_text(encoding="utf-8"))
+    listed = {row["path"] for row in raw["files"]}
+    actual = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+    require(actual == listed | {engine.ec.MANIFEST}, "Unexpected or missing component files")
+    for name in programs(target):
+        check_arch(folder / name, component.platform)
+        if component.platform != "windows-x86_64":
+            require((folder / name).stat().st_mode & 0o111, f"Missing executable mode: {name}")
+    missing = binary_deps.uncovered(folder)
+    require(not missing, f"Unbundled runtime libraries: {missing}")
+    if component.backend == "metal":
+        require(not binary_deps.too_new_for_mac(folder), "Unsupported minimum macOS")
+        resources = engine.REPO / "engine/metal"
+        for source, dest in [("kernels", "metal/kernels"), ("src/engine/msl", "metal/engine-msl"), ("src/poly", "metal")]:
+            for path in (resources / source).glob("*.metal"):
+                require((folder / dest / path.name).read_bytes() == path.read_bytes(), f"Missing or stale {path.name}")
+        require("metal/strata-quant-common.h" in listed, "Missing Metal quantization header")
+    return component
+
+
+def pack(folder, target, out, revision):
+    component = verify(folder, target)
+    require(re.fullmatch(r"[a-f0-9]{40}", revision), "Expected full commit SHA")
+    out.mkdir(parents=True, exist_ok=True)
+    name = f"polystrata-{component.version}-{target}"
+    fmt = "zip" if target.startswith("windows") else "gztar"
+    archive = Path(shutil.make_archive(str(out / name), fmt, root_dir=folder))
+    with tempfile.TemporaryDirectory() as temp:
+        shutil.unpack_archive(archive, temp)
+        verify(Path(temp), target)
+    write_json(out / (name + ".json"), {
+        "target": target, "platform": component.platform, "backend": component.backend,
+        "variant": component.variant, "engine_version": component.version, "source_revision": revision,
+        "filename": archive.name, "size": archive.stat().st_size, "sha256": engine.sha256(archive),
+        "executable_paths": programs(target),
+    })
+
+
+def refresh(folder):
+    # Signing changes only executable bytes. Rehash precisely those manifest entries.
+    manifest = folder / engine.ec.MANIFEST
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    target = data["platform"] + "-" + (data.get("variant") or data["backend"])
+    for row in data["files"]:
+        if row["path"] in programs(target) or row["path"] == "strata_kq.dll":
+            path = folder / row["path"]
+            row.update(sha256=engine.sha256(path), bytes=path.stat().st_size)
+    write_json(manifest, data)
+
+
+def index(folder, tag, revision):
+    version = project_version(engine.REPO / "engine")
+    require(re.fullmatch(rf"atomic-v{re.escape(version)}-r[1-9][0-9]*", tag), "Tag must match engine version")
+    records = []
+    for target in sorted(TARGETS):
+        stem = f"polystrata-{version}-{target}"
+        row = json.loads((folder / (stem + ".json")).read_text(encoding="utf-8"))
+        filename = stem + (".zip" if target.startswith("windows") else ".tar.gz")
+        asset = folder / filename
+        require((row["target"], row["filename"], row["source_revision"], row["engine_version"]) ==
+                (target, filename, revision, version), f"Invalid metadata for {target}")
+        require(row["size"] == asset.stat().st_size and row["sha256"] == engine.sha256(asset), f"Invalid asset: {filename}")
+        records.append(row)
+    write_json(folder / "manifest.json", {"schema_version": 1, "tag": tag, "artifacts": records})
+    (folder / "SHA256SUMS").write_text("".join(f"{r['sha256']}  {r['filename']}\n" for r in records), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version")
+    for name in ("pack", "verify", "refresh", "index"):
+        sub = commands.add_parser(name)
+        sub.add_argument("folder", type=Path)
+        if name in ("pack", "verify"):
+            sub.add_argument("target", choices=sorted(TARGETS))
+        if name == "pack":
+            sub.add_argument("out", type=Path)
+        if name == "index":
+            sub.add_argument("tag")
+        if name in ("pack", "index"):
+            sub.add_argument("revision")
+    args = vars(parser.parse_args())
+    command = args.pop("command")
+    if command == "version":
+        print(project_version(engine.REPO / "engine"))
+    else:
+        {"pack": pack, "verify": verify, "refresh": refresh, "index": index}[command](**args)
+
+
+if __name__ == "__main__":
+    main()

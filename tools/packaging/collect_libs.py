@@ -153,7 +153,7 @@ def dependencies(binary: Path, search: list[str]) -> tuple[dict[str, str], list[
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--binary", required=True, type=Path)
+    ap.add_argument("--binary", required=True, action="append", type=Path)
     ap.add_argument("--search", action="append", default=[], help="a library folder to resolve against (repeatable)")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--also", action="append", default=[], help="glob of dlopen'd libraries to add, searched in --search")
@@ -167,7 +167,7 @@ def main(argv=None) -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     copied: dict[str, str] = {}
     system: set[str] = set()
-    queue = [a.binary]
+    queue = list(a.binary)
     seen = set()
     while queue:
         item = queue.pop()
