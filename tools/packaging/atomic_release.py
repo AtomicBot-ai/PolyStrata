@@ -97,11 +97,15 @@ def verify(folder, target):
     return component
 
 
+def archive_stem(version, target):
+    return f"atomic-engine-{version}-{target}"
+
+
 def pack(folder, target, out, revision):
     component = verify(folder, target)
     require(re.fullmatch(r"[a-f0-9]{40}", revision), "Expected full commit SHA")
     out.mkdir(parents=True, exist_ok=True)
-    name = f"polystrata-{component.version}-{target}"
+    name = archive_stem(component.version, target)
     fmt = "zip" if target.startswith("windows") else "gztar"
     archive = Path(shutil.make_archive(str(out / name), fmt, root_dir=folder))
     with tempfile.TemporaryDirectory() as temp:
@@ -150,7 +154,7 @@ def index(folder, tag, revision):
     release_channel(tag, version)
     records = []
     for target in sorted(TARGETS):
-        stem = f"polystrata-{version}-{target}"
+        stem = archive_stem(version, target)
         row = json.loads((folder / (stem + ".json")).read_text(encoding="utf-8"))
         filename = stem + (".zip" if target.startswith("windows") else ".tar.gz")
         asset = folder / filename
