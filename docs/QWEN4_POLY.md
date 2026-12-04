@@ -124,6 +124,59 @@ With a 31000 MiB reserve the cache shrank from 10496 to 2018 slots and
 generation used CPU experts too. Restoring the reserve brought back all
 10496 slots and reproduced the original 16-token recovery sample.
 
+### Qwen4 IQ3 context comparison on MSI
+
+[Per-request results](qwen4-msi-iq3-context.csv) cover AtomicChat
+`Qwen4-35B-A3B-AD-IQ3_S.gguf` on Windows, RTX 5090 Laptop with 24 GiB
+VRAM and 32 GiB RAM. Both engines used resident experts, RAM PLE, FP16 KV,
+a 512 MiB reserve, a 33,792-token limit, greedy sampling and one MTP guess.
+Strata used its native pack and separate draft from the same model. Atomic
+used the embedded draft. Automatic prompt batches were capped at 2,048
+in Atomic and 8,192 in Strata on this machine.
+
+The table gives medians of three requests except where marked. The range
+shows the slowest and fastest decode in those three requests.
+
+| Input | Engine | Prefill (tok/s) | Decode (tok/s) | Decode range | TTFT (s) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2048 | Atomic before | 4872 | 183.04 | 179.8–186.0 | 0.431 |
+| 2048 | Atomic after | 4962 | 191.31 | 185.7–191.5 | 0.423 |
+| 2048 | Strata | 2615 | 200.59 | 200.4–200.7 | 0.789 |
+| 2048 | llama.cpp (one run) | 1658 | 123.28 | — | 1.271 |
+| 32768 | Atomic before | 2811 | 187.82 | 186.7–192.0 | 11.670 |
+| 32768 | Atomic after | 3646 | 204.66 | 179.9–205.7 | 8.999 |
+| 32768 | Strata | 3850 | 201.57 | 201.6–201.6 | 8.518 |
+| 32768 | llama.cpp (one run) | 3270 | 121.17 | — | 10.055 |
+
+Each comparison row is one 128-token response after a 16-token warmup at
+the same input length. An unrelated request between them clears prefix
+reuse. The hashes cover decimal token IDs joined by single spaces. Prefill
+uses engine timings. TTFT runs from sending the native request to receiving
+the first token. Decode divides 127 by the seconds between the first and
+last streamed tokens. These timings exclude loading, HTTP and tokenization.
+
+The baseline enabled graph, attention and MTP replay, grouped experts,
+BF16 mixer mode, Q80_ROWS1 and expert mode 8 manually. Later builds used
+defaults. The packed variant adds direct Q8_1 output. The resident-pairs
+variant also changes timing probes, PLE transfers and dependent launches.
+The final code is `96b0aac5b`. The intermediate `packed` rows are a local
+experiment. The comparison rows are single observations. Use the three
+repeat rows per Atomic or Strata build and input length for medians. Every repeat read
+the full prompt. Each length had its own warmup. Strata and Atomic can
+generate different replies, so the CSV includes draft counts and output hashes.
+
+The llama.cpp rows come from an earlier single run with the same prompt
+hashes, model, context limit, FP16 KV and one MTP draft. Its streamed HTTP
+measurement includes local transport overhead.
+
+To reconstruct the inputs, take the 8,192-token case from
+`tools/bench/qwen4_metal.py` with the Qwen4 tokenizer as `ids`.
+
+```python
+short = ids[:2020] + ids[-28:]
+long = [198] + ids[:16] + (ids[16:-28] * 5)[:32723] + ids[-28:]
+```
+
 ### MSI CUDA measurements and defaults
 
 See [the MSI results](qwen4-msi.csv) for the RTX 5090 Laptop (24 GiB VRAM,
@@ -145,12 +198,17 @@ saved recurrent state remains authoritative after rollback. Prompt segments
 of nine or more rows compute the convolution in parallel before saving the
 next history. Sparse attention shares index keys across four queries and keeps
 the original stable selection rule, live KV pages and scratch budget.
+Replay copies the PLE rows and token IDs together from a small pinned host
+buffer. Fully resident passes can overlap dependent launches on the same
+cards as Strata. Set `STRATA_DF_PDL=0` to disable that overlap.
 
 For one or two rows the Qwen4 GDN path combines convolution, normalization
 and gate preparation in one launch. Smaller thread blocks distribute the
 state update across more GPU cores. Verification still saves the first row
 in Poly's rollback buffers. Longer batches and other snapshot masks use the
-general recurrence.
+general recurrence. For compatible Q8 projections, GDN, sparse attention
+and the shared expert write Q8_1 activations directly into Poly's existing
+scratch space. Disable this with `STRATA_POLY_QWEN4_CUDA_QFUSE=0`.
 
 When a whole CUDA pass runs without CPU expert misses, the layer combines
 the shared gate, weighted expert sum and residual update in one launch.
@@ -160,7 +218,10 @@ Both paths read the current expert slots.
 For resident greedy CUDA verification with a two-token window and no lookup
 candidate, the CLI checks a computed draft even when its confidence is low.
 The main model still decides whether to accept it. This avoids paying for a
-draft and then recording a separate single-token pass. The usual confidence
+draft and then recording a separate single-token pass. It starts with a pair
+and skips single-token timing probes while more than 35% of the last 32
+resident proposals in this request were accepted. This uses the existing
+estimate for the extra cost of a second row. The usual confidence and timing
 policy applies when some experts leave VRAM.
 
 In a CUDA `q4_lite` build, the optional `poly_qwen4_cells_test` target checks
@@ -168,6 +229,7 @@ parallel PLE against serial CUDA and compares sparse selection with a stable
 CPU sort, including tied scores and live positions. The optional
 `poly_qwen4_gdn_test` compares one and two rows with the general CUDA path
 and checks that rejecting the second token restores the single-row state.
+It also compares all three packed activation buffers with the native quantizer.
 
 * `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` enables the original replay experiment below.
 * Use `STRATA_POLY_QWEN4_CUDA_ATTN=1` to replay attention while the query sees
