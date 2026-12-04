@@ -1,0 +1,5 @@
+input,output,kv,no_mtp_tps,previous_mtp_tps,paired_mtp_tps,min_tps,max_tps,gain_vs_previous_pct,accepted,offered,acceptance_pct,peak_rss_gib,matches_no_mtp
+43,128,grow,87.825,92.215,98.474,89.894,107.683,6.79,176,199,88.44,22.6,True
+256,512,grow,87.627,90.154,93.289,90.091,96.774,3.48,709,807,87.86,22.71,True
+2048,256,grow,82.682,79.983,93.962,92.29,95.109,17.48,327,435,75.17,22.81,True
+8192,256,whole,80.824,70.108,101.744,101.304,101.95,45.12,324,427,75.88,22.91,True

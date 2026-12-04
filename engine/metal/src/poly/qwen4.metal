@@ -392,6 +392,87 @@ inline float q4_q8_dot(device const ushort* w, device const float4* x) {
     return scale * (sums.x + sums.y) + scale * (sums.z + sums.w);
 }
 
+// Both verification rows use the same packed block. Decode it once and
+// keep independent accumulators, in the same order as q4_q8_dot.
+inline float2 q4_pair_dot(device const ushort* w, device const float4* x, uint stride) {
+    float4 s[2] = {0, 0};
+    for (uint j = 0; j < 4; ++j) {
+        float4 lo = float4(as_type<char4>(ushort2(w[1 + 2 * j], w[2 + 2 * j])));
+        float4 hi = float4(as_type<char4>(ushort2(w[9 + 2 * j], w[10 + 2 * j])));
+        for (uint t = 0; t < 2; ++t) {
+            device const float4* v = x + t * stride;
+            s[t] = fma(float4(lo.xy, hi.xy), float4(v[j].xy, v[j + 4].xy), s[t]);
+            s[t] = fma(float4(lo.zw, hi.zw), float4(v[j].zw, v[j + 4].zw), s[t]);
+        }
+    }
+    float d = float(as_type<half>(w[0]));
+    return float2(d * (s[0].x + s[0].y) + d * (s[0].z + s[0].w), d * (s[1].x + s[1].y) + d * (s[1].z + s[1].w));
+}
+
+kernel void q4_dense_pair(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                          uint b [[threadgroup_position_in_grid]]) {
+    uint lanes = a.pos <= 640 ? 32 : 16, row = b * (128 / lanes) + i / lanes, blocks = a.stride / 32;
+    float2 sum = 0;
+    if (row < uint(a.pos)) {
+        device const ushort* w = (device const ushort*)a.x + ulong(row) * blocks * 17;
+        for (uint j = i % lanes; j < blocks; j += lanes)
+            sum += q4_pair_dot(w + 17 * j, (device const float4*)a.y + 8 * j, a.stride / 4);
+    }
+    for (uint d = lanes / 2; d; d /= 2)
+        sum += simd_shuffle_xor(sum, d);
+    if (row < uint(a.pos) && !(i % lanes)) {
+        a.z[row] = sum.x;
+        a.z[a.pos + row] = sum.y;
+    }
+}
+
+kernel void q4_down_pair(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                         uint row [[threadgroup_position_in_grid]]) {
+    device const ushort* w = (device const ushort*)(row < 256 ? a.x : a.y) + (row % 256) * 256 * 17;
+    threadgroup float2 part[8];
+    float2 v = simd_sum(q4_pair_dot(w + 17 * i, (device const float4*)a.z + 8 * i, 2048));
+    if (!(i % 32))
+        part[i / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        v = 0;
+        for (uint k = 0; k < 8; ++k)
+            v += part[k];
+        if (row < 256) {
+            v *= .25f;
+            v /= 1.f + exp(-v);
+            a.w[row] = v.x;
+            a.w[256 + row] = v.y;
+        } else {
+            a.u[row - 256] = v.x;
+            a.u[4 + row - 256] = v.y;
+        }
+    }
+}
+
+kernel void q4_up_pair(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                       uint b [[threadgroup_position_in_grid]]) {
+    uint d = b * 16, c = i / 64, j = (i / 4) % 16, lane = i % 4;
+    device const ushort* w = (device const ushort*)a.x + (c * 2048 + d + j) * 8 * 17;
+    device const float4* x = (device const float4*)a.y;
+    float2 v = q4_pair_dot(w + 17 * lane, x + 8 * lane, 64) + q4_pair_dot(w + 17 * (lane + 4), x + 8 * (lane + 4), 64);
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 1);
+    threadgroup float2 gate[64];
+    if (!lane)
+        gate[c * 16 + j] = 1.f / (1.f + exp(-v));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 16) {
+        float2 sum = 0;
+        for (uint k = 0; k < 4; ++k) {
+            uint off = k * 2048 + d + i;
+            sum = fma(float2(a.z[off], a.z[8192 + off]), gate[k * 16 + i], sum);
+        }
+        a.w[d + i] = .25f * sum.x;
+        a.w[2048 + d + i] = .25f * sum.y;
+    }
+}
+
 // Window::gemv uses 16 lanes per ordinary output and 32 for narrow matrices.
 kernel void q4_dense_q8(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
                         uint b [[threadgroup_position_in_grid]]) {
@@ -547,71 +628,85 @@ template [[host_name("q4_gate_5")]] kernel decltype(q4_expert_gate<true>) q4_exp
 template [[host_name("q4_down_5")]] kernel decltype(q4_expert_down<false>) q4_expert_down<false>;
 template [[host_name("q4_down_6")]] kernel decltype(q4_expert_down<true>) q4_expert_down<true>;
 
-// Single-token GDN, following Strata gdn_step's one group per value head.
+// One or two consecutive GDN rows, following Strata gdn_step's one group per value head.
 // Poly keeps S transposed and owns the convolution history separately.
 // Four adjacent lanes update each contiguous 128-float column in place.
 struct Q4GdnArgs {
-    device float *qkv, *alpha, *beta, *dt, *decay, *state, *z, *norm, *out, *reserved;
+    device float *qkv, *alpha, *beta, *dt, *decay, *state, *z, *norm, *out, *snapshot;
 };
-kernel void q4_gdn(constant Q4GdnArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
-                   uint h [[threadgroup_position_in_grid]]) {
+template <uint Rows>
+kernel void q4_recurrent(constant Q4GdnArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                         uint h [[threadgroup_position_in_grid]]) {
     const uint j = i / 4, lane = i % 4, col = h * 128 + j;
     threadgroup float q[128], k[128], sums[8], y[128], gates[2];
-    if (i < 256) {
-        float v = a.qkv[(i / 128) * 2048 + (h % 16) * 128 + i % 128];
-        float ss = simd_sum(v * v);
-        if (!(i % 32))
-            sums[i / 32] = ss;
-        if (i < 128)
-            q[i] = v;
-        else
-            k[i - 128] = v;
-    }
-    if (!i) {
-        float g = a.alpha[h] + a.dt[h];
-        gates[0] = exp((g > 20 ? g : log(1.f + exp(g))) * a.decay[h]);
-        gates[1] = 1.f / (1.f + exp(-a.beta[h]));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < 128) {
-        q[i] *= rsqrt(sums[0] + sums[1] + sums[2] + sums[3] + 1.e-6f) * rsqrt(128.f);
-        k[i] *= rsqrt(sums[4] + sums[5] + sums[6] + sums[7] + 1.e-6f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     device float4* state = (device float4*)(a.state + col * 128);
-    float4 st[8], sk = 0, sq = 0;
-    for (uint r = 0; r < 8; ++r) {
-        uint u = lane + 4 * r;
-        st[r] = state[u] * gates[0];
-        sk = fma(st[r], ((threadgroup float4*)k)[u], sk);
-    }
-    float v = sk.x + sk.y + sk.z + sk.w;
-    v += simd_shuffle_xor(v, 2);
-    v += simd_shuffle_xor(v, 1);
-    float delta = (a.qkv[4096 + col] - v) * gates[1];
-    for (uint r = 0; r < 8; ++r) {
-        uint u = lane + 4 * r;
-        float4 next = fma(((threadgroup float4*)k)[u], float4(delta), st[r]);
-        state[u] = next;
-        sq = fma(next, ((threadgroup float4*)q)[u], sq);
-    }
-    v = sq.x + sq.y + sq.z + sq.w;
-    v += simd_shuffle_xor(v, 2);
-    v += simd_shuffle_xor(v, 1);
-    if (!lane)
-        y[j] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < 128) {
-        float ss = simd_sum(y[i] * y[i]);
-        if (!(i % 32))
-            sums[i / 32] = ss;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < 128) {
-        float inv = rsqrt((sums[0] + sums[1] + sums[2] + sums[3]) / 128.f + 1.e-6f);
-        a.out[h * 128 + i] = y[i] * inv * a.norm[i] / (1.f + exp(-a.z[h * 128 + i]));
+    float4 st[8];
+    for (uint r = 0; r < 8; ++r)
+        st[r] = state[lane + 4 * r];
+    for (uint t = 0; t < Rows; ++t) {
+        if (t)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < 256) {
+            float v = a.qkv[t * 8192 + (i / 128) * 2048 + (h % 16) * 128 + i % 128];
+            float ss = simd_sum(v * v);
+            if (!(i % 32))
+                sums[i / 32] = ss;
+            if (i < 128)
+                q[i] = v;
+            else
+                k[i - 128] = v;
+        }
+        if (!i) {
+            float g = a.alpha[t * 32 + h] + a.dt[h];
+            gates[0] = exp((g > 20 ? g : log(1.f + exp(g))) * a.decay[h]);
+            gates[1] = 1.f / (1.f + exp(-a.beta[t * 32 + h]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < 128) {
+            q[i] *= rsqrt(sums[0] + sums[1] + sums[2] + sums[3] + 1.e-6f) * rsqrt(128.f);
+            k[i] *= rsqrt(sums[4] + sums[5] + sums[6] + sums[7] + 1.e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 sk = 0, sq = 0;
+        for (uint r = 0; r < 8; ++r) {
+            uint u = lane + 4 * r;
+            st[r] *= gates[0];
+            sk = fma(st[r], ((threadgroup float4*)k)[u], sk);
+        }
+        float v = sk.x + sk.y + sk.z + sk.w;
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        float delta = (a.qkv[t * 8192 + 4096 + col] - v) * gates[1];
+        for (uint r = 0; r < 8; ++r) {
+            uint u = lane + 4 * r;
+            float4 next = fma(((threadgroup float4*)k)[u], float4(delta), st[r]);
+            st[r] = next;
+            if (t == 0 && a.snapshot)
+                ((device float4*)(a.snapshot + col * 128))[u] = next;
+            if (t + 1 == Rows)
+                state[u] = next;
+            sq = fma(next, ((threadgroup float4*)q)[u], sq);
+        }
+        v = sq.x + sq.y + sq.z + sq.w;
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        if (!lane)
+            y[j] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < 128) {
+            float ss = simd_sum(y[i] * y[i]);
+            if (!(i % 32))
+                sums[i / 32] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < 128) {
+            float inv = rsqrt((sums[0] + sums[1] + sums[2] + sums[3]) / 128.f + 1.e-6f);
+            a.out[t * 4096 + h * 128 + i] = y[i] * inv * a.norm[i] / (1.f + exp(-a.z[t * 4096 + h * 128 + i]));
+        }
     }
 }
+template [[host_name("q4_gdn")]] kernel decltype(q4_recurrent<1>) q4_recurrent<1>;
+template [[host_name("q4_gdn_pair")]] kernel decltype(q4_recurrent<2>) q4_recurrent<2>;
 
 // gr_norm2: fold the pending attention injection into the normalization.
 kernel void q4_hc_norm(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
@@ -652,8 +747,8 @@ struct Q4SharedArgs {
 };
 kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
                       uint b [[threadgroup_position_in_grid]]) {
-    const uint row = b * 4 + i / 32, lane = i % 32;
-    device float4* x = (device float4*)a.x;
+    const uint t = b / 193, row = (b % 193) * 4 + i / 32, lane = i % 32;
+    device float4* x = (device float4*)(a.x + t * 2048);
     if (row < 512) {
         float g = 0, u = 0;
         for (uint j = lane; j < 64; j += 32) {
@@ -664,7 +759,7 @@ kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_po
         g = min(simd_sum(g), a.limit);
         u = clamp(simd_sum(u), -a.limit, a.limit);
         if (!lane)
-            a.hidden[row] = g / (1.f + exp(-g)) * u;
+            a.hidden[t * 512 + row] = g / (1.f + exp(-g)) * u;
     } else if (row <= 768) {
         device float4* w = (device float4*)(row == 768 ? a.shared : a.router + (row - 512) * 2048);
         float4 acc = 0;
@@ -673,20 +768,21 @@ kernel void q4_shared(constant Q4SharedArgs& a [[buffer(0)]], uint i [[thread_po
         float v = simd_sum(acc.x + acc.y + acc.z + acc.w);
         if (!lane) {
             if (row == 768)
-                a.sg[0] = v;
+                a.sg[t] = v;
             else
-                a.scores[row - 512] = v;
+                a.scores[t * 256 + row - 512] = v;
         }
     }
 }
 
 // Fold moe_combine_sh and the residual write into a single pass.
 kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_position_in_grid]]) {
+    const uint t = j / 2048, d = j % 2048;
     float sum = 0;
     for (uint k = 0; k < 8; ++k)
-        sum += a.y[k] * a.x[k * 2048 + j];
-    sum += a.z[j] / (1.f + exp(-a.w[0]));
+        sum += a.y[t * 8 + k] * a.x[(t * 8 + k) * 2048 + d];
+    sum += a.z[j] / (1.f + exp(-a.w[t]));
     for (uint c = 0; c < 4; ++c)
-        a.v[c * 2048 + j] += sum * (2.f / (1.f + exp(-.25f * a.u[c])));
+        a.v[(t * 4 + c) * 2048 + d] += sum * (2.f / (1.f + exp(-.25f * a.u[t * 4 + c])));
 }
 #endif

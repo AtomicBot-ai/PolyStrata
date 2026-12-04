@@ -77,7 +77,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         const A modes[6] = {A::R, A::R, A::W};
         const size_t sizes[6] = {size_t(a.pos) * (a.stride / 32) * 34, size_t(a.n) * a.stride * 4,
                                  size_t(a.n) * a.pos * 4};
-        return q4_dispatch(stream, groups, a, "q4_dense_q8", 128, false, modes, sizes);
+        return q4_dispatch(stream, groups / a.n, a, a.n == 2 ? "q4_dense_pair" : "q4_dense_q8", 128, false, modes,
+                           sizes);
     }
     case Q4Op::ExpertGate:
         return q4_dispatch(stream, groups, a, a.pos ? "q4_gate_5" : "q4_gate_4", 128, true);
@@ -87,10 +88,12 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         name = "q4_hc_norm";
         break;
     case Q4Op::HcDown:
-        name = "q4_hc_down";
+        groups /= a.n;
+        name = a.n == 2 ? "q4_down_pair" : "q4_hc_down";
         break;
     case Q4Op::HcUp:
-        name = "q4_hc_up";
+        groups /= a.n;
+        name = a.n == 2 ? "q4_up_pair" : "q4_hc_up";
         break;
     case Q4Op::CompactPools:
         name = "q4_select";

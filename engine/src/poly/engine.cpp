@@ -10217,6 +10217,16 @@ void Engine::carry_in(int64_t from, int n) {
     ck(cudaStreamSynchronize(cs(st_)), "the card before");
 }
 
+void Engine::wait_decode(const char* stage, [[maybe_unused]] bool poll) {
+#if defined(STRATA_GPU_METAL)
+    if (poll && metal_poll_decode_ && all_cached()) {
+        ck(gpu::metal::synchronize_decode(cs(st_)), stage);
+        return;
+    }
+#endif
+    ck(cudaStreamSynchronize(cs(st_)), stage);
+}
+
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
     OnCard here(device_, split_);
@@ -10268,12 +10278,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             tail();
         }
         if (want_logits) {
-#if defined(STRATA_GPU_METAL)
-            if (metal_poll_decode_ && n == 1 && !draft_ && all_cached())
-                ck(gpu::metal::synchronize_decode(cs(st_)), "eval");
-            else
-#endif
-                ck(cudaStreamSynchronize(cs(st_)), "eval");
+            wait_decode("eval", n == 1 && !draft_);
         }
     }
     // behind the logits: the caller has them while the card does this
@@ -10945,7 +10950,7 @@ void Engine::window(const int32_t* tokens, int t) {
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
            "logits");
     }
-    ck(cudaStreamSynchronize(cs(st_)), "window");
+    wait_decode("window", draft_);
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;
     win_ = t;
@@ -11135,7 +11140,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.
     likeliest(logits_, draft_rows(), h_guess_, st_);
-    ck(cudaStreamSynchronize(cs(st_)), "draft");
+    wait_decode("draft", draft_);
     if (i == 0) {
         ahead_pos_ = pos_;
         ahead_tok_ = token;

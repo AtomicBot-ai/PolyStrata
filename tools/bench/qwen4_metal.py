@@ -41,7 +41,7 @@ def system():
         ("swap", ["sysctl", "-n", "vm.swapusage"]), ("pressure", ["memory_pressure", "-Q"])]}
 
 
-def native(p, ids, limit):
+def native(p, ids, limit, require_gpu=False):
     start = clock()
     print("GEN", limit, "temperature=0", ",".join(map(str, ids)), file=p.stdin, flush=True)
     tokens, times = [], []
@@ -54,6 +54,8 @@ def native(p, ids, limit):
             tokens.append(int(f[1]))
         elif f[0] == "DONE":
             assert int(f[1]) == len(tokens) and int(f[2]) == len(ids), line
+            if require_gpu and (int(f[9]) == 0 or int(f[9]) != int(f[10])):
+                raise RuntimeError(f"expected all expert calls on GPU, got {f[9]} of {f[10]}")
             return times, tokens, float(f[3]), int(f[6]), int(f[7]), int(f[8]), clock()-start, f[5], len(tokens)
         elif f[0] in ("ERR", "BAD"):
             raise RuntimeError(line)
@@ -91,7 +93,12 @@ def main():
     ap.add_argument("--profile", type=Path)
     ap.add_argument("--sizes", nargs="+", type=int, default=[43,256,2048,8192])
     ap.add_argument("--port", type=int, default=18974)
+    ap.add_argument("--poly-prompt-batch", type=int)
+    ap.add_argument("--poly-kv-whole", action="store_true")
+    ap.add_argument("--poly-require-gpu", action="store_true")
     a = ap.parse_args()
+    if (a.poly_prompt_batch or a.poly_kv_whole or a.poly_require_gpu) and a.engine not in ("poly", "mtp"):
+        ap.error("Poly memory settings require poly or mtp")
     tok = Tokenizer.from_dir(str(a.pack/"tokenizer"))
     inputs = list(cases(tok))
     url = f"http://127.0.0.1:{a.port}"
@@ -107,6 +114,10 @@ def main():
                      "--spec", "2", "--suffix-draft", "0", "--lookup-max-t", "1", "--mmap-experts"]
         else:
             args += ["--model", str(a.model), "--lookup", "0", "--ple-io", "mmap"]
+            if a.poly_prompt_batch:
+                args += ["--prompt-batch", str(a.poly_prompt_batch)]
+            if a.poly_kv_whole:
+                args += ["--kv-whole"]
             args += ["--window", "2", "--qwen4-mtp"] if a.engine=="mtp" else ["--window", "1", "--no-draft"]
     before = system()
     start = clock()
@@ -135,7 +146,7 @@ def main():
             else:
                 if not any(line.startswith("READY ") for line in p.stdout):
                     raise RuntimeError("native startup failed")
-                run = lambda ids,n: native(p,ids,n)
+                run = lambda ids,n: native(p,ids,n,a.poly_require_gpu)
             load = clock()-start
             run(inputs[0][0],16)
             for ids,limit in inputs:
@@ -148,6 +159,8 @@ def main():
                     if reused or len(ts)<2 or (a.engine!="mtp" and offered):
                         raise RuntimeError((reused,len(ts),offered))
                     record = dict(engine=a.engine,model=a.model.name,rep=rep,context=9216,prompt=len(ids),
+                                  poly_prompt_batch=a.poly_prompt_batch, poly_kv_whole=a.poly_kv_whole,
+                                  poly_require_gpu=a.poly_require_gpu,
                                   input_sha=hashlib.sha256(bytes(json.dumps(ids),"utf8")).hexdigest(),
                                   limit=limit,generated=generated,stream_ids=len(tokens),finish=finish,load_s=load,total_s=total,
                                   ttft_s=total-(clock()-ts[0]),prefill_tps=1000*len(ids)/pp,

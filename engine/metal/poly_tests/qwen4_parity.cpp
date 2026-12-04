@@ -30,52 +30,69 @@ struct Matrix {
 
 int shared(g::Stream s) {
     Matrix w(1024, 2048, GGML_TYPE_Q8_0);
-    auto x = values(2048), router = values(257 * 2048, .002f), d = values(8 * 2048), weights = values(8, .15f),
-         fo = values(2048, .2f), inj = values(4), residual = values(8192);
-    Buffer input(x), r(router), gate(w.data.size() / 2), up(w.data.size() / 2), scores(256 * 4), sg(4), hidden(512 * 4),
-        experts(d), wt(weights), down(fo), inject(inj), out(residual);
+    auto x = values(4096), router = values(257 * 2048, .002f), d = values(16 * 2048), weights = values(16, .15f),
+         fo = values(4096, .2f), inj = values(8), residual = values(16384);
+    Buffer input(x), r(router), gate(w.data.size() / 2), up(w.data.size() / 2), scores(512 * 4), sg(8),
+        hidden(1024 * 4), experts(d), wt(weights), down(fo), inject(inj), out(residual);
     gate.put(w.data.data(), w.data.size() / 2);
     up.put(w.data.data() + w.data.size() / 2, w.data.size() / 2);
     // Keep the shared router in a separate allocation, as in the model.
     Buffer scalar(2048 * 4);
     scalar.put(router.data() + 256 * 2048, 2048 * 4);
-    q4_dispatch(s, 193,
+    q4_dispatch(s, 386,
                 Q4SharedArgs{{input.ptr, r.ptr, scalar.ptr, gate.ptr, up.ptr, scores.ptr, sg.ptr, hidden.ptr}, .3f},
                 "q4_shared", 128);
-    q4_dispatch(s, 8, Q4Args{{experts.ptr, wt.ptr, down.ptr, sg.ptr, inject.ptr, out.ptr}, Q4Op::Inject, 1},
+    q4_dispatch(s, 16, Q4Args{{experts.ptr, wt.ptr, down.ptr, sg.ptr, inject.ptr, out.ptr}, Q4Op::Inject, 2},
                 "q4_combine", 256);
     ck(g::stream_synchronize(s));
-    std::vector<float> logits(257), h(512);
-    for (int j = 0; j < 257; ++j)
-        logits[j] = std::inner_product(x.begin(), x.end(), router.begin() + j * 2048, 0.);
-    for (int j = 0; j < 512; ++j) {
-        float z = std::min(.3f, w.dot(j, x.data()));
-        h[j] = z / (1 + std::exp(-z)) * std::clamp(w.dot(j + 512, x.data()), -.3f, .3f);
+    std::vector<float> logits(512), scalar_ref(2), h(1024);
+    for (int t = 0; t < 2; ++t) {
+        auto* v = x.data() + 2048 * t;
+        for (int j = 0; j <= 256; ++j) {
+            float z = std::inner_product(v, v + 2048, router.begin() + j * 2048, 0.);
+            if (j == 256)
+                scalar_ref[t] = z;
+            else
+                logits[t * 256 + j] = z;
+        }
+        for (int j = 0; j < 512; ++j) {
+            float z = std::min(.3f, w.dot(j, v));
+            h[t * 512 + j] = z / (1 + std::exp(-z)) * std::clamp(w.dot(j + 512, v), -.3f, .3f);
+        }
+        for (int j = 0; j < 2048; ++j) {
+            float y = fo[t * 2048 + j] / (1 + std::exp(-scalar_ref[t]));
+            for (int k = 0; k < 8; ++k)
+                y += weights[t * 8 + k] * d[(t * 8 + k) * 2048 + j];
+            for (int c = 0; c < 4; ++c)
+                residual[(t * 4 + c) * 2048 + j] += 2 * y / (1 + std::exp(-.25f * inj[t * 4 + c]));
+        }
     }
-    for (int j = 0; j < 2048; ++j) {
-        float v = fo[j] / (1 + std::exp(-logits.back()));
-        for (int k = 0; k < 8; ++k)
-            v += weights[k] * d[k * 2048 + j];
-        for (int c = 0; c < 4; ++c)
-            residual[c * 2048 + j] += 2 * v / (1 + std::exp(-.25f * inj[c]));
-    }
-    auto actual = scores.read(256);
-    actual.push_back(sg.read(1)[0]);
-    return compare(actual, logits, "router") + compare(hidden.read(512), h, "shared") +
-           compare(out.read(8192), residual, "combine");
+    return compare(scores.read(512), logits, "router") + compare(sg.read(2), scalar_ref, "scalar") +
+           compare(hidden.read(1024), h, "shared") + compare(out.read(16384), residual, "combine");
 }
 
 int recurrent(g::Stream s) {
-    Buffer x(values(8192)), alpha(values(32)), beta(values(32, .5f)), dt(values(32, .2f)),
-        decay(std::vector<float>(32, -.4f)), state(values(32 * 128 * 128, .1f)), refstate(values(32 * 128 * 128, .1f)),
-        z(values(4096)), norm(values(128)), out(4096 * 4), ref(4096 * 4);
-    q4_dispatch(s, 32, Q4GdnArgs{{x.ptr, alpha.ptr, beta.ptr, dt.ptr, decay.ptr, state.ptr, z.ptr, norm.ptr, out.ptr}},
-                "q4_gdn", 512);
+    constexpr int size = 32 * 128 * 128;
+    Buffer x(values(16384)), alpha(values(64)), beta(values(64, .5f)), dt(values(32, .2f)),
+        decay(std::vector<float>(32, -.4f)), state(values(size, .1f)), refstate(values(size, .1f)), z(values(8192)),
+        norm(values(128)), out(8192 * 4), ref(8192 * 4), snap(size * 4), refsnap(size * 4);
+    q4_dispatch(
+        s, 32,
+        Q4GdnArgs{{x.ptr, alpha.ptr, beta.ptr, dt.ptr, decay.ptr, state.ptr, z.ptr, norm.ptr, out.ptr, snap.ptr}},
+        "q4_gdn_pair", 512);
     gdn_step(x.as(), alpha.as(), beta.as(), dt.as(), decay.as(), refstate.as(), z.as(), norm.as(), ref.as(), 128, 32,
-             16, 1, 1.e-6f, s, nullptr, 0, 0, true);
+             16, 2, 1.e-6f, s, refsnap.as(), size, 1, true);
     ck(g::stream_synchronize(s));
-    return compare(out.read(4096), ref.read(4096), "GDN output") +
-           compare(state.read(32 * 128 * 128), refstate.read(32 * 128 * 128), "GDN state");
+    int bad = compare(out.read(8192), ref.read(8192), "GDN output") +
+              compare(state.read(size), refstate.read(size), "GDN state") +
+              compare(snap.read(size), refsnap.read(size), "GDN rejection snapshot");
+    q4_dispatch(s, 32, Q4GdnArgs{{x.ptr, alpha.ptr, beta.ptr, dt.ptr, decay.ptr, snap.ptr, z.ptr, norm.ptr, out.ptr}},
+                "q4_gdn", 512);
+    gdn_step(x.as(), alpha.as(), beta.as(), dt.as(), decay.as(), refsnap.as(), z.as(), norm.as(), ref.as(), 128, 32, 16,
+             1, 1.e-6f, s, nullptr, 0, 0, true);
+    ck(g::stream_synchronize(s));
+    return bad + compare(out.read(4096), ref.read(4096), "replacement row") +
+           compare(snap.read(size), refsnap.read(size), "replacement state");
 }
 
 int experts(g::Stream s, int wide) {

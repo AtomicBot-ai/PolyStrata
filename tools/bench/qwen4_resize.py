@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-exe, model, fixture = sys.argv[1:]
+exe, model, fixture, *flags = sys.argv[1:]
+if flags not in ([], ["--mtp"]):
+    raise SystemExit("usage: qwen4_resize.py EXE GGUF IDS [--mtp]")
+mtp = bool(flags)
 prompt = list(map(int, Path(fixture).read_text().split()))
 assert len(prompt) == 8192
 log = tempfile.NamedTemporaryFile()
@@ -18,8 +21,9 @@ p = subprocess.Popen(
         model,
         "--serve",
         "--window",
-        "1",
-        "--no-draft",
+        "2" if mtp else "1",
+        "--qwen4-mtp" if mtp else "--no-draft",
+        *(["--prompt-batch", "64", "--ram-experts-mib", "-1"] if mtp else []),
         "--lookup",
         "0",
         "--max-context",
@@ -29,7 +33,7 @@ p = subprocess.Popen(
         "--ple-io",
         "mmap",
         "--conversation-cache-mib",
-        "768",
+        "1280" if mtp else "768",
         "--conversation-cache-min-tokens",
         "1",
         "--conversation-cache-min-free-mib",
@@ -75,11 +79,17 @@ def resize(command):
 try:
     initial, _ = reply(None, "INFO")
     reply(None, "READY")
+    assert ("expert_slots=10496" if mtp else "expert_slots=10240") in initial
     first, _ = generate(prompt)
     generate([42, 43, 44])
     small = resize("VRAM 22000")
     assert f"expert_slots={small['expert_slots_full']}" in initial
-    assert 0 < small["expert_slots"] < small["expert_slots_full"]
+    assert small["expert_slots"] < small["expert_slots_full"]
+    # A large reserve can initially evict every slot. Give balanced mode
+    # a request to refill within the reduced budget. The actual long request
+    # must still exercise both CPU and GPU experts, checked in generate().
+    if not small["expert_slots"]:
+        generate([42, 43, 44, 45])
     _, reused = generate(prompt + first + [198], hybrid=True)
     assert reused >= len(prompt) - 1, reused
     full = resize("VRAM")
@@ -94,10 +104,11 @@ try:
         current = int(changes[-1]) if changes else full["expert_slots"]
         if current == full["expert_slots_full"]:
             break
-    else:
-        raise RuntimeError("full cache did not return within eight requests")
     again, reused = generate(prompt)
     assert reused >= len(prompt) - 1, reused
+    print(f"Restored {reused} tokens, identical continuation = {again == first}")
+    if current != full["expert_slots_full"]:
+        raise RuntimeError(f"only {current} expert slots returned within eight requests")
     assert again == first, (again, first)
     print("Recovered full cache and original greedy continuation")
 finally:

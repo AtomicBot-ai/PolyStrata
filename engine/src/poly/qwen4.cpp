@@ -213,20 +213,20 @@ bool compact_experts(const Layer& l) {
             (l.gu_type == uint32_t(T::Q5_K) && l.d_type == uint32_t(T::Q6_K)));
 }
 } // namespace
-// These three stages share a predicate. Only a fully resident T1 can leave
+// These three stages share a predicate. Only a fully resident trunk window can leave
 // the shared gate and weighted sum pending until layer_tail. Poly invalidates
 // all recordings when it changes the cache or moves its scratch buffers.
 bool Qwen4::resident_step(const Layer& l, int n) const {
-    return n == 1 && !draft_ && opt_.metal_optimize && !opt_.dump && all_cached() && d_slots_ &&
-           card_rows() >= n_used_ && compact_experts(l) && l.gate_inp.type == uint32_t(quant::Type::F32) &&
-           l.sh_gate.type == q8 && l.sh_up.type == q8 && l.sh_down.type == q8 && l.gate_inp.scale == 1 &&
-           l.sh_gate.scale == 1 && l.sh_up.scale == 1;
+    return (n == 1 || (draft_ && n == 2)) && (!draft_ || &l != &layers_[n_layer_]) && opt_.metal_optimize &&
+           !opt_.dump && all_cached() && d_slots_ && card_rows() >= n * n_used_ && compact_experts(l) &&
+           l.gate_inp.type == uint32_t(quant::Type::F32) && l.sh_gate.type == q8 && l.sh_up.type == q8 &&
+           l.sh_down.type == q8 && l.gate_inp.scale == 1 && l.sh_gate.scale == 1 && l.sh_up.scale == 1;
 }
 
 void Qwen4::moe_shared(const Layer& l, int il, int n) {
     if (!resident_step(l, n))
         return Qwen35::moe_shared(l, il, n);
-    lin(l.sh_down, h_, fo_, 1);
+    lin(l.sh_down, h_, fo_, n);
 }
 
 bool Qwen4::metal_decode_experts(const Layer& l, int il, int n, const void* const* table) {
@@ -361,17 +361,21 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     dbg("hc_attn", il, xn_, E);
     auto& b = blocks_[il];
 #if defined(STRATA_GPU_METAL)
-    // The single-token path commits in place. Keep Poly's snapshot-aware
-    // recurrence for verification, prompt chunks and speculative rollback.
-    if (opt_.metal_optimize && b.gdn && n == 1 && !draft_ && !snap_bits_) {
-        lin(b.wqkv, xn_, proj_, 1);
-        lin(b.wz, xn_, z_, 1);
-        lin(b.alpha, xn_, alpha_, 1);
-        lin(b.beta, xn_, beta_, 1);
-        conv4_silu(proj_, b.past, fp(b.conv), qkv_, conv_dim_, 1, st_);
-        q4_dispatch(st_, 32, Q4GdnArgs{{qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s, z_, fp(b.o_norm), gated_}},
-                    "q4_gdn", 512);
-        lin(b.wo, gated_, ao_, 1);
+    // A rejected second token restores Poly's ordinary snapshot of row zero.
+    // Keep the general recurrence for split CPU windows and longer prompts.
+    if (opt_.metal_optimize && b.gdn && (n == 1 || (draft_ && n == 2)) && snap_bits_ <= 1 && !rows_of_ &&
+        (!draft_ || all_cached())) {
+        lin(b.wqkv, xn_, proj_, n);
+        lin(b.wz, xn_, z_, n);
+        lin(b.alpha, xn_, alpha_, n);
+        lin(b.beta, xn_, beta_, n);
+        float* conv_snap = snap_bits_ ? snap_at_ + (b.past - state_) : nullptr;
+        float* state_snap = snap_bits_ ? snap_at_ + (b.s - state_) : nullptr;
+        conv4_silu(proj_, b.past, fp(b.conv), qkv_, conv_dim_, n, st_, conv_snap, rec_n_, snap_bits_);
+        q4_dispatch(st_, 32,
+                    Q4GdnArgs{{qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s, z_, fp(b.o_norm), gated_, state_snap}},
+                    n == 2 ? "q4_gdn_pair" : "q4_gdn", 512);
+        lin(b.wo, gated_, ao_, n);
     } else
 #endif
     {
@@ -387,7 +391,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
 #if defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
         q4_dispatch(
-            st_, 193,
+            st_, n * 193,
             Q4SharedArgs{{xn_, l.gate_inp.p, b.sh_gate_inp.p, l.sh_gate.p, l.sh_up.p, rl_, sg_, h_}, clamp_shexp_[il]},
             "q4_shared", 128);
         return;
@@ -401,7 +405,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
 void Qwen4::layer_tail(Layer& l, int, int n) {
 #if defined(STRATA_GPU_METAL)
     if (resident_step(l, n)) {
-        q4_dispatch(st_, 8, Q4Args{{d_, d_wts_, fo_, sg_, inject_, r_}, Q4Op::Inject, n}, "q4_combine", 256);
+        q4_dispatch(st_, n * 8, Q4Args{{d_, d_wts_, fo_, sg_, inject_, r_}, Q4Op::Inject, n}, "q4_combine", 256);
         return;
     }
 #endif
@@ -513,7 +517,8 @@ void Qwen4::sparse_attention(int il, int pos, int n) {
 #if defined(STRATA_GPU_METAL)
     // Reuse the score matrix for partial softmax rows. Short contexts use
     // contiguous ranges. Long contexts also need the 512 selected pool IDs.
-    const int tiles = sparse ? 64 : std::min(64, (pos + 32) / 32);
+    const auto tiles_at = [](int position) { return std::min(64, position / 32 + 1); };
+    const int tiles = tiles_at(stride - 1);
     const size_t parts = size_t(n) * 16 * tiles * 258;
     const size_t capacity = size_t(chunk_) * 16 * opt_.max_context;
     const bool split = opt_.metal_optimize && n <= 2 && parts + (sparse ? size_t(n) * 512 : 0) <= capacity;
@@ -537,17 +542,22 @@ void Qwen4::sparse_attention(int il, int pos, int n) {
     lin(b.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 512, fp(b.q_norm), q_, 256, 16, 64, theta_scale_, pos, n, rms_eps_, st_);
     attn_store(b, pos, n);
-    for (int at = 0; at < n; at += chunk_) {
-        int m = std::min(n - at, chunk_);
+    int batch = chunk_;
+#if defined(STRATA_GPU_METAL)
+    // At a tile or sparsity boundary, each verification row must use the
+    // same reduction order it would have used as a single accepted token.
+    if (split && (tiles_at(pos) != tiles || (pos < 2052 && sparse)))
+        batch = 1;
+#endif
+    for (int at = 0; at < n; at += batch) {
+        int m = std::min(n - at, batch);
 #if defined(STRATA_GPU_METAL)
         if (split) {
-            q4_run(st_, m * 16 * tiles,
-                   {{q_ + at * 4096, b.keys, b.vals, ids ? ids + at * 512 : nullptr, score_},
-                    Q4Op::PartialValues,
-                    m,
-                    pos + at,
-                    tiles});
-            q4_run(st_, m * 16, {{score_, att_ + at * 4096}, Q4Op::MergeValues, m, 0, tiles});
+            const int count = tiles_at(pos + at);
+            float* selected = pos + at >= 2052 ? ids + at * 512 : nullptr;
+            q4_run(st_, m * 16 * count,
+                   {{q_ + at * 4096, b.keys, b.vals, selected, score_}, Q4Op::PartialValues, m, pos + at, count});
+            q4_run(st_, m * 16, {{score_, att_ + at * 4096}, Q4Op::MergeValues, m, 0, count});
             continue;
         }
 #endif

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef Q4_LLAMA
 #include "llama.h"
@@ -15,8 +16,9 @@
 #endif
 
 int main(int argc, char** argv) {
-    if (argc != 4)
-        throw std::runtime_error("usage: probe model.gguf ids.txt output.bin");
+    const bool whole = argc == 5 && std::string_view(argv[4]) == "--kv-whole";
+    if (argc != 4 && !whole)
+        throw std::runtime_error("usage: probe model.gguf ids.txt output.bin [--kv-whole]");
     std::ifstream in(argv[2]);
     std::vector<int32_t> ids;
     for (int32_t t; in >> t;)
@@ -45,6 +47,11 @@ int main(int argc, char** argv) {
     o.max_context = 9216;
     o.kv_format = strata::poly::KvFmt::kFp16;
     o.qwen4_mtp = true;
+    if (whole) {
+        o.kv_grow = false;
+        o.prompt_batch = 256;
+        o.ple_io = "mmap";
+    }
     auto e = strata::poly::Engine::open(o);
     const int vocab = e->n_vocab();
 #endif
@@ -52,7 +59,7 @@ int main(int argc, char** argv) {
     out.write(reinterpret_cast<const char*>(header), sizeof(header));
     for (int at = 0, end = 1; at < 8192; end = std::min(8192, end + 1026)) {
         while (at < end) {
-            int n = std::min(1024, end - at);
+            int n = std::min(whole ? 256 : 1024, end - at);
 #ifdef Q4_LLAMA
             if (llama_decode(ctx, llama_batch_get_one(ids.data() + at, n)))
                 throw std::runtime_error("llama decode");

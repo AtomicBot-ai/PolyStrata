@@ -45,7 +45,7 @@ Use `--no-graphs` to disable replay or `--no-metal-optimize` to disable the spec
 
 The Qwen4 kernels read the current Poly expert slots. They keep no second copy of the experts.
 When all slots are present, supported Compact layers can read the selected weights directly.
-Single-token decode without MTP can also run the router and shared projections together.
+The trunk can run the router and shared projections together for one token or a verification pair.
 When the cache shrinks, Poly discards recordings that reference the old buffers and resumes
 hybrid routing. Split attention uses the existing score buffer only when the partial results fit.
 Metal recordings themselves can hold resources while active.
@@ -78,8 +78,8 @@ the most likely token matched the original Poly port at seven positions and llam
 eight. Some distributions differed substantially. These samples do not measure answer quality.
 
 Set `STRATA_POLY_QWEN4_SPIN=1` to poll the Metal completion signal for up to 20 ms
-while waiting for single-token logits. This can occupy a CPU core. It defaults to off.
-It applies only with Metal optimization enabled, all experts resident and MTP off.
+while waiting for single-token logits, a draft or a verification window. This can occupy a CPU core.
+It defaults to off and applies only with Metal optimization enabled and all experts resident.
 Hybrid requests use the regular wait even when the variable is set. The reserve,
 eviction policy and conversation cache settings stay the same.
 
@@ -91,6 +91,53 @@ On the same M4 Max with 48 GiB, the original Poly port decoded 48.43 tokens/s af
 one-token windows, no lookup and no MTP. The earlier Strata run reached 91.51 and 89.22.
 These were separate runs on the same machine. See the [optimized medians](qwen4-metal-optimized.csv)
 and the original results below. Set the polling variable explicitly to reproduce the optimized run.
+
+### Two-token verification on Metal
+
+With embedded MTP, the trunk checks the current token and one proposed token together.
+The two rows share Q8 weight reads in dense projections and hyper-connections. The recurrent
+kernel keeps both steps in one dispatch. It saves the state after the first row in Poly's
+existing rollback buffer. A rejected proposal can then be replaced without replaying the prefix.
+At attention tile boundaries each row uses the reduction order of its single-token position.
+
+The [paired measurements](qwen4-metal-mtp.csv) use AtomicChat AD-Q4_K_M-Compact on an M4 Max
+with 48 GiB. The comparison build was `ab03575dd`. The new MTP medians were 98.47, 93.29,
+93.96 and 101.74 confirmed tokens/s after 43, 256, 2048 and 8192 input tokens. All three
+runs per input reproduced the greedy IDs of the corresponding no-MTP control. A checkpoint
+probe also reproduced the next logits exactly after rejecting a token and restoring state.
+These checks cover the measured prompts only. The runs were sequential and throughput
+varied, especially on short inputs. The comparison includes extending optional polling to MTP.
+
+For this benchmark only, the expert split was held fixed and all expert calls ran on the GPU.
+With MTP the expert cache was 19.9 GiB, versus 19.1 GiB without it. The 8192-token case
+allocated KV up front because a frozen cache could not release memory for KV growth.
+Keep the freeze variable unset for normal use. Under memory pressure a live resize can
+refill the entire expert cache and pause generation. In one separate pressure test,
+two resizes coincided with a 56-second decode of 16 tokens.
+
+With MTP, growing KV and a 64-token prompt batch, the live resize test evicted all
+10496 experts. Poly automatically refilled 6365 slots. A hybrid request reused 8191
+tokens and ran 2726 of 11272 expert calls on the CPU. After releasing the reserve,
+the cache grew from 4005 slots to 10496. The original 16-token continuation matched.
+The adaptive drafter offered no guesses on that last short replay. The separate
+checkpoint probe explicitly exercises rejection. Recovery depends on available RAM.
+With a 256-token prompt batch one run recovered only 10359 slots within eight requests.
+
+Run each mode separately with fresh output files. The benchmark checks GPU expert counts.
+
+```sh
+for mode in poly mtp; do
+  STRATA_FREEZE_EXPERTS=1 STRATA_POLY_QWEN4_SPIN=1 python3 tools/bench/qwen4_metal.py "$mode" \
+    --exe "$POLY" --model "$GGUF" --pack "$PACK" --poly-prompt-batch 256 --poly-require-gpu \
+    --sizes 43 256 2048 --out "$mode-short.jsonl"
+  STRATA_FREEZE_EXPERTS=1 STRATA_POLY_QWEN4_SPIN=1 python3 tools/bench/qwen4_metal.py "$mode" \
+    --exe "$POLY" --model "$GGUF" --pack "$PACK" --poly-prompt-batch 256 --poly-require-gpu \
+    --poly-kv-whole --sizes 8192 --out "$mode-long.jsonl"
+done
+```
+
+For the checkpoint probe, append `--kv-whole` to allocate KV at startup and use 256-token
+prompt chunks. For the live resize check, append `--mtp` to `qwen4_resize.py`'s arguments.
 
 ## Reproducing the measurements
 
