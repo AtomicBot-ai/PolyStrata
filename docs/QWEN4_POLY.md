@@ -41,6 +41,64 @@ recurrent state and scratch space. The port uses FP16 attention KV. On Metal, Po
 layers. It still computes the position-dependent PLE lookup and attention for each request.
 Use `--no-graphs` to disable replay or `--no-metal-optimize` to disable the specialized path.
 
+### Experimental CUDA replay
+
+Set `STRATA_POLY_QWEN4_CUDA_GRAPHS=1` before starting the engine to record and
+replay fixed recurrent layers. The experiment is off by default. `--no-graphs`
+still disables it. Layer 1 reads token history on the host. Sparse attention
+takes a changing position. Both stay outside layer replay. Poly still places
+experts, grows KV and resizes the cache during use.
+
+On Windows with AD-Q4_K_M-Compact, FP16 KV, mmap PLE and automatic expert placement,
+we timed three greedy replies to the 43-token prompt from `qwen4_metal.py`.
+Each reply generated 128 tokens. Median streamed decode rates in tokens/s:
+
+* RTX 5090 Laptop, 24 GiB. Replay changed 51.8 to 78.1 without MTP and 60.4 to
+  106.2 with MTP. Individual runs varied widely.
+* RTX 4070 Laptop, 8 GiB. Replay changed 42.1 to 43.8 without MTP and 55.4 to
+  52.3 with MTP.
+
+These are throughput observations. Greedy outputs differed. Even with replay off
+and the same 8500 experts fixed on the 5090, repeated replies diverged. Exact
+replay parity remains unverified. Keep the experiment off for normal use.
+
+In separate runs with replay on, median time to the first token without and with
+MTP was 261 and 298 ms on the 5090 (8500 fixed slots), and 260 and 265 ms on the
+4070 (automatic placement, 64-token prompt batch). These settings differ from
+the throughput runs above.
+
+With replay and MTP, raising and releasing the reserve exercised CPU fallback.
+The cache grew back from 7502 to 9790 slots on the 5090 and from 836 to 1558 on
+the 4070. Both reused 257 tokens of a parked 258-token prompt. The 4070 continuation
+changed after resizing.
+
+To reproduce, save the first prompt from `cases()` as space-separated token IDs.
+Run `python tools/bench/qwen4_cuda.py EXE GGUF IDS NEW_OUTPUT_DIR --reserve MIB`.
+We used 5500 MiB on the 5090 and 2400 on the 4070. Omit the reserve to skip resizing.
+For a separate repeatability check set `STRATA_GPU_EXPERTS` to a count that fits,
+omit the reserve and compare the cache hashes in the logs. Unset it afterwards.
+
+### Short requests on Metal
+
+On the M4 Max with 48 GiB, we timed the same 43-token prompt three times after
+warmup, with polling on, mmap PLE, automatic placement and no reused prompt tokens.
+Median time from the native request to the first token, followed by median streamed
+decode speed, with MTP off and then on:
+
+* AD-IQ2_XS. 228 ms and 54.6 tokens/s, then 237 ms and 72.4 tokens/s.
+* AD-IQ3_S. 225 ms and 77.4 tokens/s, then 230 ms and 108.0 tokens/s.
+* AD-Q4_K_M-Compact. 235 ms and 85.9 tokens/s, then 304 ms and 60.8 tokens/s.
+  One MTP request took 27.4 seconds to return its first token. With a 64-token
+  prompt batch we also observed a long pause during decode. A process sample
+  caught the main thread refilling the expert cache during a resize.
+
+The files use different formats even outside the routed experts. IQ2 uses Q5_K
+for stream mixing and Q6_K for many dense projections. IQ3 uses the fast Q8
+path there. Only Compact matches the fused expert path. With one input token
+and 12 output tokens, Metal profiling level 2 counted 24041, 15317 and 10517
+dispatches respectively. This profiling mode changes scheduling. Use ordinary
+runs for throughput. MTP acceptance also depends on the prompt.
+
 ### Metal decode and memory
 
 The Qwen4 kernels read the current Poly expert slots. They keep no second copy of the experts.

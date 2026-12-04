@@ -35,8 +35,13 @@ void Qwen4::load_geometry() {
     opt_.graphs = opt_.graphs && opt_.metal_optimize;
     const char* poll = std::getenv("STRATA_POLY_QWEN4_SPIN");
     metal_poll_decode_ = opt_.metal_optimize && poll && std::strcmp(poll, "1") == 0;
-#else
+#elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
+#else
+    // Only fixed GDN layers are replayable. PLE reads host history and sparse
+    // attention takes the current position by value on every launch.
+    const char* replay = std::getenv("STRATA_POLY_QWEN4_CUDA_GRAPHS");
+    opt_.graphs = opt_.graphs && replay && std::strcmp(replay, "1") == 0;
 #endif
     Qwen35::load_geometry();
     if (opt_.draft && !draft_)
